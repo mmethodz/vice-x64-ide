@@ -6,6 +6,7 @@
 #define X64_NATIVE_HOST_H
 void x64_native_prepare(int *argc, char **argv);
 void x64_native_pump(void);
+void x64_native_pump_live(void);
 void x64_native_program_applied(void);
 int x64_native_program_may_apply(void);
 void x64_native_program_rejected(void);

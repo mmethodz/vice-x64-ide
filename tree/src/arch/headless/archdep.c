@@ -76,8 +76,17 @@ int archdep_init(int *argc, char **argv)
     /* set argv0 for program_name()/boot_path() calls (yes, not ideal) */
     archdep_program_path_set_argv0(argv[0]);
 
+#ifdef LINUX_COMPILE
+    /* The XDG roots themselves may not exist on the first launch. */
+    if (archdep_mkdir_recursive(archdep_user_cache_path(), 0700) != 0 ||
+        archdep_mkdir_recursive(archdep_user_config_path(), 0700) != 0 ||
+        archdep_mkdir_recursive(archdep_user_state_path(), 0700) != 0) {
+        return -1;
+    }
+#else
     archdep_create_user_cache_dir();
     archdep_create_user_config_dir();
+#endif
 
     /* needed for early log control (parses for -silent/-verbose) */
     log_early_init(*argc, argv);

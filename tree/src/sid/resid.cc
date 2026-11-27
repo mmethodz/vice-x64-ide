@@ -50,6 +50,7 @@ extern log_t sound_log;
 } // extern "C"
 
 #include "resid/sid.h"
+#include <new>
 /* resid-dtv/ is used for DTVSID, but the API is the same */
 
 using namespace reSID;
@@ -63,7 +64,20 @@ struct sound_s
 
     /* resid sid implementation */
     reSID::SID *sid;
+
+    /* x64 (owned): which chip and settings this is, for the tracker's loop:
+       a core is put back only into the chip it was taken from, as set. */
+    unsigned long x64_serial;
+
+    /* x64 (owned): the last init's sample rate and clock, for the seek's
+       scratch chip, set as this one; whether that init succeeded; and what
+       it set (model, filter, bias, voice mask, sampling) as one value: a
+       seek's core fits any chip set so, however often it is set again. */
+    int x64_speed, x64_cycles_per_sec, x64_inited;
+    unsigned long long x64_settings;
 };
+
+static unsigned long resid_x64_serials;
 
 typedef struct sound_s sound_t;
 
@@ -92,12 +106,42 @@ static sound_t *resid_open(uint8_t *sidstate)
 
     psid = new sound_t;
     psid->sid = new reSID::SID;
+    psid->x64_serial = ++resid_x64_serials;
+    psid->x64_speed = psid->x64_cycles_per_sec = psid->x64_inited = 0;
+    psid->x64_settings = 0;
 
     for (i = 0x00; i <= 0x18; i++) {
         psid->sid->write(i, sidstate[i]);
     }
 
     return psid;
+}
+
+/* x64 (owned): what an init at these rates sets now (the resources it
+   reads), as one value; 0 when they cannot be read. */
+static unsigned long long resid_x64_fingerprint(int speed, int cycles_per_sec, int factor)
+{
+    int model, filters_enabled, rawoutput, sampling, passband_percentage, gain_percentage, filter_bias_mV, eight;
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    if (resources_get_int("SidFilters", &filters_enabled) < 0 || resources_get_int("SidModel", &model) < 0 ||
+        resources_get_int("SidResidEnableRawOutput", &rawoutput) < 0 || resources_get_int("SidResidSampling", &sampling) < 0) {
+        return 0;
+    }
+    eight = model == 1 || model == 2;
+    if (resources_get_int(eight ? "SidResid8580Passband" : "SidResidPassband", &passband_percentage) < 0 ||
+        resources_get_int(eight ? "SidResid8580Gain" : "SidResidGain", &gain_percentage) < 0 ||
+        resources_get_int(eight ? "SidResid8580FilterBias" : "SidResidFilterBias", &filter_bias_mV) < 0) {
+        return 0;
+    }
+    const long long values[] = { model, filters_enabled, rawoutput, sampling, passband_percentage, gain_percentage,
+                                 filter_bias_mV, speed, cycles_per_sec, factor };
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+        for (int b = 0; b < 8; b++) {
+            h ^= (unsigned long long)((values[v] >> (b * 8)) & 0xff);
+            h *= 0x100000001b3ULL;
+        }
+    }
+    return h ? h : 1;
 }
 
 static int resid_init(sound_t *psid, int speed, int cycles_per_sec, int factor)
@@ -109,6 +153,10 @@ static int resid_init(sound_t *psid, int speed, int cycles_per_sec, int factor)
     int filters_enabled, model, sampling, passband_percentage, gain_percentage, filter_bias_mV;
     int rawoutput;
 
+    psid->x64_serial = ++resid_x64_serials;
+    psid->x64_speed = speed;
+    psid->x64_cycles_per_sec = cycles_per_sec;
+    psid->x64_inited = 0;
     if (resources_get_int("SidFilters", &filters_enabled) < 0) {
         return 0;
     }
@@ -234,6 +282,8 @@ static int resid_init(sound_t *psid, int speed, int cycles_per_sec, int factor)
                 speed, method_text,
                 rawoutput ? ", raw debug output enabled": "");
 
+    psid->x64_settings = resid_x64_fingerprint(speed, cycles_per_sec, factor);
+    psid->x64_inited = 1;
     return 1;
 }
 
@@ -433,6 +483,106 @@ static void resid_state_write(sound_t *psid, sid_snapshot_state_t *sid_state)
     state.voice_mask = (reg4)sid_state->voice_mask;
 
     psid->sid->write_state((const reSID::SID::State)state);
+}
+
+/* x64 (owned): the SID tracker's loop, the chip's core in memory. */
+void *resid_x64_core_take(sound_t *psid, void *core)
+{
+    reSID::SID::X64Core *c = static_cast<reSID::SID::X64Core *>(core);
+    if (!c) {
+        c = new (std::nothrow) reSID::SID::X64Core;
+        if (!c) {
+            return NULL;
+        }
+    }
+    psid->sid->x64_take_core(*c);
+    return c;
+}
+
+void resid_x64_core_put(sound_t *psid, const void *core)
+{
+    psid->sid->x64_put_core(*static_cast<const reSID::SID::X64Core *>(core));
+}
+
+void resid_x64_core_free(void *core)
+{
+    delete static_cast<reSID::SID::X64Core *>(core);
+}
+
+size_t resid_x64_core_bytes(void)
+{
+    return sizeof(reSID::SID::X64Core);
+}
+
+unsigned long resid_x64_serial(sound_t *psid)
+{
+    return psid->x64_serial;
+}
+
+unsigned long long resid_x64_settings(sound_t *psid)
+{
+    return psid->x64_inited ? psid->x64_settings : 0;
+}
+
+unsigned long long resid_x64_settings_now(sound_t *psid)
+{
+    return psid->x64_inited ? resid_x64_fingerprint(psid->x64_speed, psid->x64_cycles_per_sec, psid->factor) : 0;
+}
+
+int resid_x64_probe(sound_t *psid, int *out, int capacity)
+{
+    return psid->sid->x64_probe(out, capacity);
+}
+
+/* x64 (owned): the SID tracker's seek. A scratch chip set as `live` was at
+   its last init (model, filter and its bias, voice mask, sampling), never
+   heard: a song's SID writes are replayed into it, cycle by cycle as the
+   live chip's resampling clocks it, and its core then put into the live
+   chip. NULL when the live chip's init did not succeed. */
+sound_t *resid_x64_scratch_open(sound_t *live)
+{
+    uint8_t zeros[0x20] = {0};
+    sound_t *scratch;
+    if (!live || !live->x64_inited) {
+        return NULL;
+    }
+    scratch = resid_open(zeros);
+    if (!resid_init(scratch, live->x64_speed, live->x64_cycles_per_sec, live->factor)) {
+        resid_close(scratch);
+        return NULL;
+    }
+    return scratch;
+}
+
+void resid_x64_scratch_close(sound_t *scratch)
+{
+    resid_close(scratch);
+}
+
+void resid_x64_scratch_reset(sound_t *scratch)
+{
+    scratch->sid->reset();
+}
+
+/* `count` writes of 4 bytes each (cycles to clock before it, LE u16; the
+   register; the value) into the scratch chip, each after its cycles. */
+void resid_x64_scratch_replay(sound_t *scratch, const unsigned char *writes, uint32_t count)
+{
+    reSID::SID *sid = scratch->sid;
+    for (uint32_t i = 0; i < count; i++, writes += 4) {
+        for (unsigned int cycles = writes[0] | (writes[1] << 8); cycles; cycles--) {
+            sid->clock();
+        }
+        sid->write(writes[2], writes[3]);
+    }
+}
+
+void resid_x64_scratch_clock(sound_t *scratch, uint32_t cycles)
+{
+    reSID::SID *sid = scratch->sid;
+    for (; cycles; cycles--) {
+        sid->clock();
+    }
 }
 
 sid_engine_t resid_hooks =

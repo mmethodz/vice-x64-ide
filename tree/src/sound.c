@@ -1769,6 +1769,24 @@ int sound_read(uint16_t addr, int chipno)
     return sound_machine_read(snddata.psid[chipno], addr);
 }
 
+#ifdef WEB64_HOST_NATIVE
+int x64_checkpoint_store(sound_t *psid, uint8_t command);
+
+/* x64 (owned): the chips brought up to this cycle, for a probe at a stop. */
+void sound_x64_sync(void)
+{
+    (void)sound_run_sound();
+}
+
+/* x64 (owned, ST4p): the frames the sound buffer holds now. During the
+   device's write: those written, and after them the incomplete fragment
+   kept for the next flush (whose last frame ends at the current cycle). */
+int sound_x64_buffered_frames(void)
+{
+    return snddata.bufptr;
+}
+#endif
+
 void sound_store(uint16_t addr, uint8_t val, int chipno)
 {
     int i;
@@ -1780,6 +1798,15 @@ void sound_store(uint16_t addr, uint8_t val, int chipno)
     if (chipno >= snddata.sound_chip_channels) {
         return;
     }
+
+#ifdef WEB64_HOST_NATIVE
+    /* x64 (owned): the SID tracker's loop asks at the chip's unused
+       register $1E, the chip brought up to this cycle above. Taken by the
+       loop when armed; else the chip's as ever. */
+    if (chipno == 0 && addr == 0x1e && x64_checkpoint_store(snddata.psid[0], val)) {
+        return;
+    }
+#endif
 
     /* perform the actual write to the sound chip */
     sound_machine_store(snddata.psid[chipno], addr, val);

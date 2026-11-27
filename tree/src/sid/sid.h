@@ -240,6 +240,7 @@ void sid_sound_machine_store(sound_t *psid, uint16_t addr, uint8_t byte);
 void sid_sound_machine_reset(sound_t *psid, CLOCK cpu_clk);
 char *sid_sound_machine_dump_state(sound_t *psid);
 int sid_sound_machine_cycle_based(void);
+int sid_x64_engine_is_resid(void);
 int sid_sound_machine_channels(void);
 void sid_sound_machine_enable(int enable);
 sid_engine_model_t **sid_get_engine_model_list(void);

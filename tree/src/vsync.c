@@ -317,6 +317,13 @@ void vsync_set_machine_parameter(double refresh, long cycles)
     cycles_per_sec = cycles;
     cycles_per_frame = (double)cycles / refresh;
     set_timer_speed(relative_speed);
+#ifdef WEB64_HOST_NATIVE
+    /* x64: warp draws at the machine's own frame rate (the owner: smooth
+       warp, not Source's 10fps); its cost is drawing those frames. */
+    if (refresh > 0) {
+        warp_render_tick_interval = tick_per_second() / refresh;
+    }
+#endif
 }
 
 double vsync_get_refresh_frequency(void)
@@ -336,8 +343,14 @@ void vsync_init(void (*hook)(void))
         vsync_set_warp_mode(initial_warp_mode_resource);
     }
 
+#ifdef WEB64_HOST_NATIVE
+    /* x64: warp draws at the machine's own frame rate (50 until the
+       machine sets it in vsync_set_machine_parameter). */
+    warp_render_tick_interval = tick_per_second() / (refresh_frequency > 0 ? refresh_frequency : 50.0);
+#else
     /* Limit warp rendering to 10fps */
     warp_render_tick_interval = tick_per_second() / 10.0;
+#endif
 
     vsync_hook = hook;
     vsync_suspend_speed_eval();
@@ -487,6 +500,10 @@ static void update_performance_metrics(tick_t frame_tick)
     }
 }
 
+#ifdef WEB64_HOST_NATIVE
+void x64_native_pump_live(void);
+#endif
+
 void vsync_do_end_of_line(void)
 {
 #ifdef WEB64_HOST_NATIVE
@@ -607,6 +624,11 @@ void vsync_do_end_of_line(void)
 
         /* deal with pending user input */
         joystick();
+#ifdef WEB64_HOST_NATIVE
+        /* The SID tracker's live writes, read every sync rather than once a
+         * frame (x64-native-host-impl.h). */
+        x64_native_pump_live();
+#endif
 
         last_sync_tick = tick_now;
         last_sync_clk = main_cpu_clock;

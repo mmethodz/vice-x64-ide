@@ -11,6 +11,7 @@
 #include "x64-native-launch-permit.h"
 #include "x64-native-audio-host-impl.h"
 #include "x64-native-delivery-impl.h"
+#include "x64-native-checkpoint-impl.h"
 #if defined(ENABLE_PROFILER) && ENABLE_PROFILER
 #include "c64/x64-profiler-native.h"
 int vice_web_profiler_control(int command, int frames, int capacity, uint32_t epoch);
@@ -61,6 +62,7 @@ static void x64_put64(unsigned char *p, uint64_t v)
 {
     x64_put32(p, (uint32_t)v); x64_put32(p + 4, (uint32_t)(v >> 32));
 }
+#include "x64-native-seek-impl.h"
 static void x64_native_reply(uint16_t op, uint64_t request, int status, const void *data, size_t length)
 {
     unsigned char h[X64_NATIVE_HEADER] = { 'X', '6', '4', 'V', 2, 0 };
@@ -227,6 +229,7 @@ void x64_native_program_applied(void)
         vice_web_profiler_control(4, 0, 0, info[6]);
     }
 #endif
+    x64_checkpoint_dropped();
     x64_native_epoch++;
     x64_native_generation = x64_native_pending_generation;
     x64_native_delivery_context(x64_native_epoch, x64_native_generation, x64_native_is_stopped(), 1);
@@ -302,6 +305,9 @@ static void x64_native_command(const unsigned char *h, const unsigned char *p, u
             features |= (UINT64_C(1) << 13) | (UINT64_C(1) << 14) | (UINT64_C(1) << 15);
             bitmap |= (UINT64_C(1) << 44) | (UINT64_C(1) << 45) | (UINT64_C(1) << 46) |
                 (UINT64_C(1) << 47) | (UINT64_C(1) << 48);
+            features |= UINT64_C(1) << 16; /* the SID tracker's loop checkpoint, op 64 */
+            features |= UINT64_C(1) << 17; /* the SID tracker's seek, op 65 */
+            features |= UINT64_C(1) << 18; /* the SID tracker's live write, op 66 */
             memset(small, 0, 96);
             x64_put32(small, 1); x64_put32(small + 4, 96); x64_put32(small + 8, 2);
             x64_put64(small + 16, features);
@@ -313,6 +319,7 @@ static void x64_native_command(const unsigned char *h, const unsigned char *p, u
             x64_put32(small + 44, delivery ? 3 : 0); x64_put32(small + 48, delivery ? 16384 : 0);
             x64_put32(small + 52, 2); x64_put32(small + 56, 16 * 1024 * 1024);
             x64_put64(small + 64, bitmap);
+            x64_put64(small + 72, UINT64_C(1) | UINT64_C(2) | UINT64_C(4)); /* ops 64, 65 and 66 */
             x64_put32(small + 80, X64_NATIVE_MAX_INPUT); x64_put32(small + 84, X64_NATIVE_MAX_OUTPUT);
             x64_native_reply(op, request, 0, small, 96); return;
         }
@@ -320,11 +327,13 @@ static void x64_native_command(const unsigned char *h, const unsigned char *p, u
             unsigned char status[192] = {0};
             uint32_t loader; int32_t error; int control_result = 0;
             if (op == 43) {
+                /* ST4p: operations 8 and 9 (a metronome click) carry
+                 * its core clock at 24. */
                 if (n != 32 || x64_get32(p) != 1 || x64_get32(p + 4) != 32 ||
-                    x64_get32(p + 20) || x64_get64(p + 24)) break;
+                    x64_get32(p + 20) || (x64_get32(p + 8) != 8 && x64_get32(p + 8) != 9 && x64_get64(p + 24))) break;
                 if (!x64_native_audio_host_available()) { result = -4; goto failed; }
                 control_result = x64_native_audio_host_control(x64_get32(p + 8),
-                    x64_get32(p + 12), x64_get32(p + 16));
+                    x64_get32(p + 12), x64_get32(p + 16), x64_get64(p + 24));
             } else if (n) break;
             x64_put32(status, 1); x64_put32(status + 4, 192);
             x64_native_audio_host_status(&loader, &error, status + 16);
@@ -709,6 +718,108 @@ static void x64_native_command(const unsigned char *h, const unsigned char *p, u
             if (vice_web_monitor_step_instruction() < 0) exit(EXIT_FAILURE);
             goto deferred;
         }
+        case 64: {
+            /* The SID tracker's loop checkpoint: 0 arm with the host's kept
+             * ranges (count, then from/to pairs), 1 disarm, 2 status, 3 the
+             * chip's core as integers (brought up to this cycle; at a stop). */
+            uint32_t action, count, i, kept = 258;
+            int bad = 0;
+            if (n < 4) break;
+            action = x64_get32(p);
+            if (action == 0) {
+                if (n < 8) break;
+                count = x64_get32(p + 4);
+                if (count > X64_CHECKPOINT_KEEPS - 2 || n != 8 + count * 8) break;
+                for (i = 0; i < count; i++) {
+                    uint32_t from = x64_get32(p + 8 + i * 8), to = x64_get32(p + 12 + i * 8);
+                    if (from > to || to > 0xffff) bad = 1;
+                    else kept += to - from + 1;
+                }
+                if (bad || kept > X64_CHECKPOINT_KEPT_BYTES) break;
+                x64_checkpoint_arm(count, p + 8);
+            } else if (action == 1) {
+                if (n != 4) break;
+                x64_checkpoint_disarm();
+            } else if (action == 3) {
+                int values[X64_CHECKPOINT_PROBE];
+                unsigned char bytes[X64_CHECKPOINT_PROBE * 4];
+                int got;
+                if (n != 4) break;
+                if (!sid_x64_engine_is_resid() || !sound_get_psid(0)) { result = -4; goto failed; }
+                sound_x64_sync();
+                got = resid_x64_probe(sound_get_psid(0), values, X64_CHECKPOINT_PROBE);
+                if (got < 0 || got > X64_CHECKPOINT_PROBE) { result = -5; goto failed; }
+                for (i = 0; i < (uint32_t)got; i++) x64_put32(bytes + i * 4, (uint32_t)values[i]);
+                x64_native_reply(op, request, 0, bytes, (uint32_t)got * 4); return;
+            } else if (action != 2 || n != 4) break;
+            memset(small, 0, 72);
+            x64_put32(small, 1); x64_put32(small + 4, 72);
+            x64_put32(small + 8, (uint32_t)x64_checkpoint.armed);
+            x64_put32(small + 12, (uint32_t)x64_checkpoint.valid);
+            x64_put32(small + 16, (uint32_t)sid_x64_engine_is_resid());
+            x64_put32(small + 20, x64_checkpoint.armed ? x64_checkpoint.keeps : 0);
+            x64_put64(small + 24, x64_checkpoint.captures);
+            x64_put64(small + 32, x64_checkpoint.restores);
+            x64_put64(small + 40, x64_checkpoint.refused);
+            x64_put64(small + 48, x64_checkpoint.last_ns);
+            x64_put64(small + 56, x64_checkpoint.max_ns);
+            x64_put64(small + 64, (uint64_t)x64_checkpoint_bytes());
+            x64_native_reply(op, request, 0, small, 72); return;
+        }
+        case 65: {
+            /* The SID tracker's seek: 0 begin (LE u64 key: 0 from the chip
+             * reset, else a kept core), 1 append (u32 writes, u32 marks,
+             * then 4-byte writes and 12-byte marks), 2 end (u32 cycles on to
+             * the guest's ask), 3 the last of the keys kept (u32 count, then
+             * u64 keys), 4 drop what is prepared, 5 status. Each answers
+             * with the status. */
+            uint32_t action, count, marks, found = X64_SEEK_NONE;
+            if (n < 4) break;
+            action = x64_get32(p);
+            if (action == 0) {
+                if (n != 12) break;
+                result = x64_seek_begin(x64_get64(p + 4));
+                if (result) { result = result == -1 ? -6 : -7; goto failed; }
+            } else if (action == 1) {
+                if (n < 12) break;
+                count = x64_get32(p + 4); marks = x64_get32(p + 8);
+                if (count > (X64_NATIVE_MAX_INPUT / 4) || marks > (X64_NATIVE_MAX_INPUT / 12) ||
+                    (size_t)n != 12 + (size_t)count * 4 + (size_t)marks * 12) break;
+                if (x64_seek_append(p + 12, count, p + 12 + count * 4, marks)) { result = -6; goto failed; }
+            } else if (action == 2) {
+                if (n != 8) break;
+                if (x64_seek_end(x64_get32(p + 4))) { result = -6; goto failed; }
+            } else if (action == 3) {
+                if (n < 8) break;
+                count = x64_get32(p + 4);
+                if (count > (X64_NATIVE_MAX_INPUT / 8) || (size_t)n != 8 + (size_t)count * 8) break;
+                found = x64_seek_query(p + 8, count);
+            } else if (action == 4) {
+                if (n != 4) break;
+                x64_seek_drop();
+            } else if (action != 5 || n != 4) break;
+            x64_seek_status(small, found);
+            x64_native_reply(op, request, 0, small, X64_SEEK_STATUS); return;
+        }
+        case 66: {
+            /* The SID tracker's live write: 1-16 bytes (u32 address, u32
+             * count, the bytes) into plain RAM as the helper runs, at the
+             * frame boundary this command is read at, no pause; the answer
+             * is the cycle they went in at (u64). The live notes' mailbox and
+             * the driver's controls; the epoch and generation already match. */
+            uint32_t address, count, i;
+            int config, memory_hack = -1;
+            if (n < 8) break;
+            address = x64_get32(p); count = x64_get32(p + 4);
+            if (count < 1 || count > 16 || n != 8 + count || address > 0x10000 - count) break;
+            if (resources_get_int("MemoryHack", &memory_hack) < 0 || memory_hack != 0) { result = -4; goto failed; }
+            config = mem_get_current_bank_config();
+            for (i = 0; i < count; i++)
+                if (!vice_web_c64_plain_ram(config, address + i)) { result = -4; goto failed; }
+            for (i = 0; i < count; i++) mem_inject(address + i, p[8 + i]);
+            x64_put64(small, (uint64_t)maincpu_clk);
+            x64_native_reply(op, request, 0, small, 8); return;
+        }
         default: result = -4; goto failed;
     }
     result = -1;
@@ -722,9 +833,57 @@ deferred:
     x64_native_pending_request = request; x64_native_pending_generation = generation;
 }
 
+/* One whole command into the input buffer, as much as the pipe has: its
+ * header, then (in the same call, so a payload does not wait for another
+ * pump) its payload. 1 with `*out` its length once it is all there. */
+static int x64_native_read_command(size_t *out)
+{
+    size_t wanted; int count, round;
+    for (round = 0; round < 2; round++) {
+        wanted = x64_native_received < X64_NATIVE_HEADER ? X64_NATIVE_HEADER :
+            X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
+        if (wanted > sizeof(x64_native_input)) exit(EXIT_FAILURE);
+        if (wanted <= x64_native_received) { *out = wanted; return 1; }
+        {
+#ifdef WINDOWS_COMPILE
+            DWORD available = 0; HANDLE input = (HANDLE)_get_osfhandle(_fileno(stdin));
+            if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL)) exit(EXIT_FAILURE);
+            if (!available) return 0;
+            if (available > wanted - x64_native_received) available = (DWORD)(wanted - x64_native_received);
+            count = _read(_fileno(stdin), x64_native_input + x64_native_received, available);
+#else
+            struct pollfd input = { 0, POLLIN, 0 };
+            if (poll(&input, 1, 0) <= 0) return 0;
+            count = (int)read(0, x64_native_input + x64_native_received, wanted - x64_native_received);
+#endif
+            if (count <= 0) exit(EXIT_FAILURE);
+        }
+        x64_native_received += (size_t)count;
+        if (x64_native_received < X64_NATIVE_HEADER) return 0;
+        if (memcmp(x64_native_input, "X64V\2\0", 6) || x64_get32(x64_native_input + 12) != 0 ||
+            x64_get32(x64_native_input + 8) > X64_NATIVE_MAX_INPUT) exit(EXIT_FAILURE);
+        wanted = X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
+        if (x64_native_received >= wanted) { *out = wanted; return 1; }
+    }
+    return 0;
+}
+
+/* The SID tracker's live writes (op 66) between frames: read at the core's
+ * host-time syncs (every half millisecond) as well as at the frame's pump.
+ * Only a whole op 66 is applied here; any other command waits in the buffer
+ * for the frame's pump, and nothing is read while a reply is deferred. */
+void x64_native_pump_live(void)
+{
+    size_t wanted;
+    if (!x64_native_enabled || x64_native_pending || !x64_native_read_command(&wanted)) return;
+    if ((uint16_t)(x64_native_input[6] | (x64_native_input[7] << 8)) != 66) return;
+    x64_native_command(x64_native_input, x64_native_input + X64_NATIVE_HEADER, (uint32_t)(wanted - X64_NATIVE_HEADER));
+    x64_native_received = 0;
+}
+
 void x64_native_pump(void)
 {
-    size_t wanted; int count;
+    size_t wanted;
     if (!x64_native_enabled) return;
     x64_native_delivery_poll();
     if (x64_native_pending) {
@@ -741,29 +900,7 @@ void x64_native_pump(void)
             x64_native_pending = 0; x64_native_status(x64_native_pending_op, x64_native_pending_request);
         } else return;
     }
-    wanted = x64_native_received < X64_NATIVE_HEADER ? X64_NATIVE_HEADER :
-        X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
-    if (wanted > sizeof(x64_native_input)) exit(EXIT_FAILURE);
-    if (wanted > x64_native_received) {
-#ifdef WINDOWS_COMPILE
-        DWORD available = 0; HANDLE input = (HANDLE)_get_osfhandle(_fileno(stdin));
-        if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL)) exit(EXIT_FAILURE);
-        if (!available) return;
-        if (available > wanted - x64_native_received) available = (DWORD)(wanted - x64_native_received);
-        count = _read(_fileno(stdin), x64_native_input + x64_native_received, available);
-#else
-        struct pollfd input = { 0, POLLIN, 0 };
-        if (poll(&input, 1, 0) <= 0) return;
-        count = (int)read(0, x64_native_input + x64_native_received, wanted - x64_native_received);
-#endif
-        if (count <= 0) exit(EXIT_FAILURE);
-        x64_native_received += (size_t)count;
-        if (x64_native_received < X64_NATIVE_HEADER) return;
-        if (memcmp(x64_native_input, "X64V\2\0", 6) || x64_get32(x64_native_input + 12) != 0 ||
-            x64_get32(x64_native_input + 8) > X64_NATIVE_MAX_INPUT) exit(EXIT_FAILURE);
-        wanted = X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
-        if (x64_native_received < wanted) return;
-    }
+    if (!x64_native_read_command(&wanted)) return;
     x64_native_command(x64_native_input, x64_native_input + X64_NATIVE_HEADER, (uint32_t)(wanted - X64_NATIVE_HEADER));
     x64_native_received = 0;
 }

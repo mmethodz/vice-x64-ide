@@ -1,0 +1,170 @@
+--- a/src/arch/headless/x64-native-host-impl.h
++++ b/src/arch/headless/x64-native-host-impl.h
+@@ -307,6 +307,7 @@
+                 (UINT64_C(1) << 47) | (UINT64_C(1) << 48);
+             features |= UINT64_C(1) << 16; /* the SID tracker's loop checkpoint, op 64 */
+             features |= UINT64_C(1) << 17; /* the SID tracker's seek, op 65 */
++            features |= UINT64_C(1) << 18; /* the SID tracker's live write, op 66 */
+             memset(small, 0, 96);
+             x64_put32(small, 1); x64_put32(small + 4, 96); x64_put32(small + 8, 2);
+             x64_put64(small + 16, features);
+@@ -318,7 +319,7 @@
+             x64_put32(small + 44, delivery ? 3 : 0); x64_put32(small + 48, delivery ? 16384 : 0);
+             x64_put32(small + 52, 2); x64_put32(small + 56, 16 * 1024 * 1024);
+             x64_put64(small + 64, bitmap);
+-            x64_put64(small + 72, UINT64_C(1) | UINT64_C(2)); /* ops 64 and 65 */
++            x64_put64(small + 72, UINT64_C(1) | UINT64_C(2) | UINT64_C(4)); /* ops 64, 65 and 66 */
+             x64_put32(small + 80, X64_NATIVE_MAX_INPUT); x64_put32(small + 84, X64_NATIVE_MAX_OUTPUT);
+             x64_native_reply(op, request, 0, small, 96); return;
+         }
+@@ -798,6 +799,25 @@
+             x64_seek_status(small, found);
+             x64_native_reply(op, request, 0, small, X64_SEEK_STATUS); return;
+         }
++        case 66: {
++            /* The SID tracker's live write: 1-16 bytes (u32 address, u32
++             * count, the bytes) into plain RAM as the helper runs, at the
++             * frame boundary this command is read at, no pause; the answer
++             * is the cycle they went in at (u64). The live notes' mailbox and
++             * the driver's controls; the epoch and generation already match. */
++            uint32_t address, count, i;
++            int config, memory_hack = -1;
++            if (n < 8) break;
++            address = x64_get32(p); count = x64_get32(p + 4);
++            if (count < 1 || count > 16 || n != 8 + count || address > 0x10000 - count) break;
++            if (resources_get_int("MemoryHack", &memory_hack) < 0 || memory_hack != 0) { result = -4; goto failed; }
++            config = mem_get_current_bank_config();
++            for (i = 0; i < count; i++)
++                if (!vice_web_c64_plain_ram(config, address + i)) { result = -4; goto failed; }
++            for (i = 0; i < count; i++) mem_inject(address + i, p[8 + i]);
++            x64_put64(small, (uint64_t)maincpu_clk);
++            x64_native_reply(op, request, 0, small, 8); return;
++        }
+         default: result = -4; goto failed;
+     }
+     result = -1;
+@@ -811,9 +831,57 @@
+     x64_native_pending_request = request; x64_native_pending_generation = generation;
+ }
+ 
++/* One whole command into the input buffer, as much as the pipe has: its
++ * header, then (in the same call, so a payload does not wait for another
++ * pump) its payload. 1 with `*out` its length once it is all there. */
++static int x64_native_read_command(size_t *out)
++{
++    size_t wanted; int count, round;
++    for (round = 0; round < 2; round++) {
++        wanted = x64_native_received < X64_NATIVE_HEADER ? X64_NATIVE_HEADER :
++            X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
++        if (wanted > sizeof(x64_native_input)) exit(EXIT_FAILURE);
++        if (wanted <= x64_native_received) { *out = wanted; return 1; }
++        {
++#ifdef WINDOWS_COMPILE
++            DWORD available = 0; HANDLE input = (HANDLE)_get_osfhandle(_fileno(stdin));
++            if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL)) exit(EXIT_FAILURE);
++            if (!available) return 0;
++            if (available > wanted - x64_native_received) available = (DWORD)(wanted - x64_native_received);
++            count = _read(_fileno(stdin), x64_native_input + x64_native_received, available);
++#else
++            struct pollfd input = { 0, POLLIN, 0 };
++            if (poll(&input, 1, 0) <= 0) return 0;
++            count = (int)read(0, x64_native_input + x64_native_received, wanted - x64_native_received);
++#endif
++            if (count <= 0) exit(EXIT_FAILURE);
++        }
++        x64_native_received += (size_t)count;
++        if (x64_native_received < X64_NATIVE_HEADER) return 0;
++        if (memcmp(x64_native_input, "X64V\2\0", 6) || x64_get32(x64_native_input + 12) != 0 ||
++            x64_get32(x64_native_input + 8) > X64_NATIVE_MAX_INPUT) exit(EXIT_FAILURE);
++        wanted = X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
++        if (x64_native_received >= wanted) { *out = wanted; return 1; }
++    }
++    return 0;
++}
++
++/* The SID tracker's live writes (op 66) between frames: read at the core's
++ * host-time syncs (every half millisecond) as well as at the frame's pump.
++ * Only a whole op 66 is applied here; any other command waits in the buffer
++ * for the frame's pump, and nothing is read while a reply is deferred. */
++void x64_native_pump_live(void)
++{
++    size_t wanted;
++    if (!x64_native_enabled || x64_native_pending || !x64_native_read_command(&wanted)) return;
++    if ((uint16_t)(x64_native_input[6] | (x64_native_input[7] << 8)) != 66) return;
++    x64_native_command(x64_native_input, x64_native_input + X64_NATIVE_HEADER, (uint32_t)(wanted - X64_NATIVE_HEADER));
++    x64_native_received = 0;
++}
++
+ void x64_native_pump(void)
+ {
+-    size_t wanted; int count;
++    size_t wanted;
+     if (!x64_native_enabled) return;
+     x64_native_delivery_poll();
+     if (x64_native_pending) {
+@@ -830,29 +898,7 @@
+             x64_native_pending = 0; x64_native_status(x64_native_pending_op, x64_native_pending_request);
+         } else return;
+     }
+-    wanted = x64_native_received < X64_NATIVE_HEADER ? X64_NATIVE_HEADER :
+-        X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
+-    if (wanted > sizeof(x64_native_input)) exit(EXIT_FAILURE);
+-    if (wanted > x64_native_received) {
+-#ifdef WINDOWS_COMPILE
+-        DWORD available = 0; HANDLE input = (HANDLE)_get_osfhandle(_fileno(stdin));
+-        if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL)) exit(EXIT_FAILURE);
+-        if (!available) return;
+-        if (available > wanted - x64_native_received) available = (DWORD)(wanted - x64_native_received);
+-        count = _read(_fileno(stdin), x64_native_input + x64_native_received, available);
+-#else
+-        struct pollfd input = { 0, POLLIN, 0 };
+-        if (poll(&input, 1, 0) <= 0) return;
+-        count = (int)read(0, x64_native_input + x64_native_received, wanted - x64_native_received);
+-#endif
+-        if (count <= 0) exit(EXIT_FAILURE);
+-        x64_native_received += (size_t)count;
+-        if (x64_native_received < X64_NATIVE_HEADER) return;
+-        if (memcmp(x64_native_input, "X64V\2\0", 6) || x64_get32(x64_native_input + 12) != 0 ||
+-            x64_get32(x64_native_input + 8) > X64_NATIVE_MAX_INPUT) exit(EXIT_FAILURE);
+-        wanted = X64_NATIVE_HEADER + x64_get32(x64_native_input + 8);
+-        if (x64_native_received < wanted) return;
+-    }
++    if (!x64_native_read_command(&wanted)) return;
+     x64_native_command(x64_native_input, x64_native_input + X64_NATIVE_HEADER, (uint32_t)(wanted - X64_NATIVE_HEADER));
+     x64_native_received = 0;
+ }
+--- a/src/arch/headless/x64-native-host.h
++++ b/src/arch/headless/x64-native-host.h
+@@ -6,6 +6,7 @@
+ #define X64_NATIVE_HOST_H
+ void x64_native_prepare(int *argc, char **argv);
+ void x64_native_pump(void);
++void x64_native_pump_live(void);
+ void x64_native_program_applied(void);
+ int x64_native_program_may_apply(void);
+ void x64_native_program_rejected(void);
+--- a/src/vsync.c
++++ b/src/vsync.c
+@@ -487,6 +487,10 @@
+     }
+ }
+ 
++#ifdef WEB64_HOST_NATIVE
++void x64_native_pump_live(void);
++#endif
++
+ void vsync_do_end_of_line(void)
+ {
+ #ifdef WEB64_HOST_NATIVE
+@@ -607,6 +611,11 @@
+ 
+         /* deal with pending user input */
+         joystick();
++#ifdef WEB64_HOST_NATIVE
++        /* The SID tracker's live writes, read every sync rather than once a
++         * frame (x64-native-host-impl.h). */
++        x64_native_pump_live();
++#endif
+ 
+         last_sync_tick = tick_now;
+         last_sync_clk = main_cpu_clock;

@@ -1004,6 +1004,17 @@ char *sid_sound_machine_dump_state(sound_t *psid)
     return sid_engine.dump_state(psid);
 }
 
+/* x64 (owned): whether the chips play through reSID, whose core the SID
+   tracker's loop takes and puts back. */
+int sid_x64_engine_is_resid(void)
+{
+#ifdef HAVE_RESID
+    return sid_engine.store == resid_hooks.store;
+#else
+    return 0;
+#endif
+}
+
 int sid_sound_machine_cycle_based(void)
 {
     switch (sidengine) {

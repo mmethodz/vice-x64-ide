@@ -95,6 +95,26 @@ public:
   State read_state();
   void write_state(const State& state);
 
+  // x64 (owned): the chip's complete core in memory, for the SID tracker's
+  // loop and seek, put back into the chip it was taken from or one set
+  // alike (the seek's scratch chip): the voices (oscillator, noise and
+  // envelope state, pipelines included), the filter (its integrators and
+  // noise), the bus and the write pipeline. The external filter and the
+  // resampler are output history and go on.
+  struct X64Core {
+    Voice voice[3];
+    Filter filter;
+    reg8 bus_value;
+    cycle_count bus_value_ttl;
+    cycle_count write_pipeline;
+    reg8 write_address;
+  };
+  void x64_take_core(X64Core& core) const;
+  void x64_put_core(const X64Core& core);
+  // The core's values as integers, for proofs: per voice its oscillator,
+  // noise and envelope state, then the bus and the filter's integrators.
+  int x64_probe(int* out, int capacity) const;
+
   // 16-bit input (EXT IN).
   void input(short sample);
 

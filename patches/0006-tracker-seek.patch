@@ -1,0 +1,583 @@
+--- a/src/arch/headless/x64-native-checkpoint-impl.h
++++ b/src/arch/headless/x64-native-checkpoint-impl.h
+@@ -22,6 +22,9 @@
+ #include "sid/sid.h"
+ #include "sid/resid.h"
+ #include "arch/shared/archdep_tick.h"
++
++/* The seek's ask (x64-native-seek-impl.h, included after this). */
++static int x64_seek_put(sound_t *psid);
+ 
+ #define X64_CHECKPOINT_KEEPS 8
+ #define X64_CHECKPOINT_KEPT_BYTES 4096
+@@ -77,13 +80,18 @@
+ }
+ 
+ /* From sound_store: the chip's register $1E written with `command`. True
+- * when the loop took it. */
++ * when the loop took it (1 and 2) or the seek (3: its prepared core put
++ * into the chip, armed or not). */
++int x64_checkpoint_store(sound_t *psid, uint8_t command);
+ int x64_checkpoint_store(sound_t *psid, uint8_t command)
+ {
+     tick_t start;
+     uint64_t ns;
+     unsigned int i;
+     size_t at;
++    if (command == 3) {
++        return x64_seek_put(psid);
++    }
+     if (!x64_checkpoint.armed || (command != 1 && command != 2)) {
+         return 0;
+     }
+--- a/src/arch/headless/x64-native-host-impl.h
++++ b/src/arch/headless/x64-native-host-impl.h
+@@ -62,6 +62,7 @@
+ {
+     x64_put32(p, (uint32_t)v); x64_put32(p + 4, (uint32_t)(v >> 32));
+ }
++#include "x64-native-seek-impl.h"
+ static void x64_native_reply(uint16_t op, uint64_t request, int status, const void *data, size_t length)
+ {
+     unsigned char h[X64_NATIVE_HEADER] = { 'X', '6', '4', 'V', 2, 0 };
+@@ -305,6 +306,7 @@
+             bitmap |= (UINT64_C(1) << 44) | (UINT64_C(1) << 45) | (UINT64_C(1) << 46) |
+                 (UINT64_C(1) << 47) | (UINT64_C(1) << 48);
+             features |= UINT64_C(1) << 16; /* the SID tracker's loop checkpoint, op 64 */
++            features |= UINT64_C(1) << 17; /* the SID tracker's seek, op 65 */
+             memset(small, 0, 96);
+             x64_put32(small, 1); x64_put32(small + 4, 96); x64_put32(small + 8, 2);
+             x64_put64(small + 16, features);
+@@ -316,7 +318,7 @@
+             x64_put32(small + 44, delivery ? 3 : 0); x64_put32(small + 48, delivery ? 16384 : 0);
+             x64_put32(small + 52, 2); x64_put32(small + 56, 16 * 1024 * 1024);
+             x64_put64(small + 64, bitmap);
+-            x64_put64(small + 72, UINT64_C(1)); /* op 64 */
++            x64_put64(small + 72, UINT64_C(1) | UINT64_C(2)); /* ops 64 and 65 */
+             x64_put32(small + 80, X64_NATIVE_MAX_INPUT); x64_put32(small + 84, X64_NATIVE_MAX_OUTPUT);
+             x64_native_reply(op, request, 0, small, 96); return;
+         }
+@@ -761,6 +763,41 @@
+             x64_put64(small + 64, (uint64_t)x64_checkpoint_bytes());
+             x64_native_reply(op, request, 0, small, 72); return;
+         }
++        case 65: {
++            /* The SID tracker's seek: 0 begin (LE u64 key: 0 from the chip
++             * reset, else a kept core), 1 append (u32 writes, u32 marks,
++             * then 4-byte writes and 12-byte marks), 2 end (u32 cycles on to
++             * the guest's ask), 3 the last of the keys kept (u32 count, then
++             * u64 keys), 4 drop what is prepared, 5 status. Each answers
++             * with the status. */
++            uint32_t action, count, marks, found = X64_SEEK_NONE;
++            if (n < 4) break;
++            action = x64_get32(p);
++            if (action == 0) {
++                if (n != 12) break;
++                result = x64_seek_begin(x64_get64(p + 4));
++                if (result) { result = result == -1 ? -6 : -7; goto failed; }
++            } else if (action == 1) {
++                if (n < 12) break;
++                count = x64_get32(p + 4); marks = x64_get32(p + 8);
++                if (count > (X64_NATIVE_MAX_INPUT / 4) || marks > (X64_NATIVE_MAX_INPUT / 12) ||
++                    (size_t)n != 12 + (size_t)count * 4 + (size_t)marks * 12) break;
++                if (x64_seek_append(p + 12, count, p + 12 + count * 4, marks)) { result = -6; goto failed; }
++            } else if (action == 2) {
++                if (n != 8) break;
++                if (x64_seek_end(x64_get32(p + 4))) { result = -6; goto failed; }
++            } else if (action == 3) {
++                if (n < 8) break;
++                count = x64_get32(p + 4);
++                if (count > (X64_NATIVE_MAX_INPUT / 8) || (size_t)n != 8 + (size_t)count * 8) break;
++                found = x64_seek_query(p + 8, count);
++            } else if (action == 4) {
++                if (n != 4) break;
++                x64_seek_drop();
++            } else if (action != 5 || n != 4) break;
++            x64_seek_status(small, found);
++            x64_native_reply(op, request, 0, small, X64_SEEK_STATUS); return;
++        }
+         default: result = -4; goto failed;
+     }
+     result = -1;
+--- /dev/null
++++ b/src/arch/headless/x64-native-seek-impl.h
+@@ -0,0 +1,267 @@
++/* The SID tracker's seek (x64 ST3): playing from anywhere in a song with
++ * the state the song has there. GPL-2.0-or-later, like VICE. Included once
++ * by x64-native-host-impl.h, before the loop checkpoint.
++ *
++ * The player's memory there is the host's: it runs the player and the
++ * driver's copy to the SID on its own 6502 and injects the program as it
++ * stands at the seek's call. The chip's state is replayed here (op 65): the
++ * song's SID writes from its start, each after its cycles, into a scratch
++ * chip set as the live one, cycle by cycle as the live chip's resampling
++ * clocks it, never heard; begun from the chip reset or from a core kept
++ * before, appended in pieces (the host stops between them when a stop
++ * overtakes the seek), ended where the guest will ask. On the way the cores
++ * at the host's marks are kept under its keys (each names the writes before
++ * it) in a bounded cache, so a later seek begins from the last mark whose
++ * writes are still the song's. The program's first call asks at the SID's
++ * unused register $1E with 3, and the prepared core is put into the live
++ * chip inside that write, the chip brought up to its cycle: from there the
++ * song's writes are timed by the live chip as ever. One prepared core, used
++ * once; a live chip set otherwise (another model or setting) drops all of
++ * it, one set again alike (as each program applied sets it) keeps it.
++ */
++#include "sound.h"
++#include "sid/sid.h"
++#include "sid/resid.h"
++#include "arch/shared/archdep_tick.h"
++
++#define X64_SEEK_CACHE 1024 /* about 17 minutes of song, a core a second: 4.9 MB */
++#define X64_SEEK_NONE UINT32_C(0xffffffff)
++
++static struct {
++    sound_t *scratch;
++    unsigned long long scratch_of; /* the live chip's settings the scratch is set as */
++    int replaying;
++    uint64_t cycles, ns; /* this replay's */
++    void *ready;
++    unsigned long long ready_settings;
++    int ready_valid;
++    struct {
++        uint64_t key, used;
++        void *core;
++    } cache[X64_SEEK_CACHE];
++    unsigned int cached;
++    uint64_t clock, prepared, puts, refused, kept, last_ns, last_cycles;
++} x64_seek;
++
++static sound_t *x64_seek_live(void)
++{
++    return sid_x64_engine_is_resid() ? sound_get_psid(0) : NULL;
++}
++
++static void x64_seek_forget(void)
++{
++    unsigned int i;
++    for (i = 0; i < x64_seek.cached; i++) {
++        resid_x64_core_free(x64_seek.cache[i].core);
++    }
++    x64_seek.cached = 0;
++    x64_seek.replaying = 0;
++    x64_seek.ready_valid = 0;
++}
++
++/* The scratch chip set as the live one: made again, and what was kept
++   dropped, when the live chip is another. */
++static int x64_seek_scratch(sound_t *live)
++{
++    if (!live) {
++        return 0;
++    }
++    /* As the live chip is set, or will be once a setting changed meanwhile
++       is applied (a program's model, at its next frame). */
++    const unsigned long long want = resid_x64_settings_now(live);
++    if (!want) {
++        return 0;
++    }
++    if (x64_seek.scratch && x64_seek.scratch_of == want) {
++        return 1;
++    }
++    x64_seek_forget();
++    if (x64_seek.scratch) {
++        resid_x64_scratch_close(x64_seek.scratch);
++    }
++    x64_seek.scratch = resid_x64_scratch_open(live);
++    x64_seek.scratch_of = x64_seek.scratch ? resid_x64_settings(x64_seek.scratch) : 0;
++    return x64_seek.scratch_of != 0 && x64_seek.scratch_of == want;
++}
++
++static int x64_seek_find(uint64_t key)
++{
++    unsigned int i;
++    for (i = 0; i < x64_seek.cached; i++) {
++        if (x64_seek.cache[i].key == key) {
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++/* The scratch chip's core kept under `key`: the least recently used given
++   up when the cache is full. */
++static void x64_seek_keep(uint64_t key)
++{
++    int at = x64_seek_find(key);
++    unsigned int i;
++    void *core;
++    if (at < 0) {
++        if (x64_seek.cached < X64_SEEK_CACHE) {
++            at = (int)x64_seek.cached;
++            x64_seek.cache[at].core = NULL;
++        } else {
++            at = 0;
++            for (i = 1; i < x64_seek.cached; i++) {
++                if (x64_seek.cache[i].used < x64_seek.cache[at].used) {
++                    at = (int)i;
++                }
++            }
++        }
++    }
++    core = resid_x64_core_take(x64_seek.scratch, x64_seek.cache[at].core);
++    if (!core) {
++        return;
++    }
++    x64_seek.cache[at].core = core;
++    x64_seek.cache[at].key = key;
++    x64_seek.cache[at].used = ++x64_seek.clock;
++    if ((unsigned int)at == x64_seek.cached) {
++        x64_seek.cached++;
++    }
++    x64_seek.kept++;
++}
++
++static uint64_t x64_seek_ns(tick_t start)
++{
++    return (uint64_t)(tick_t)(tick_now() - start) * UINT64_C(1000000000) / (uint64_t)tick_per_second();
++}
++
++/* Begun from the chip reset (key 0) or the core kept under `key`; -1 when
++   it is not kept, -2 when no scratch chip can be set as the live one. */
++static int x64_seek_begin(uint64_t key)
++{
++    int at;
++    if (!x64_seek_scratch(x64_seek_live())) {
++        return -2;
++    }
++    x64_seek.ready_valid = 0;
++    x64_seek.replaying = 0;
++    if (key) {
++        at = x64_seek_find(key);
++        if (at < 0) {
++            return -1;
++        }
++        resid_x64_core_put(x64_seek.scratch, x64_seek.cache[at].core);
++        x64_seek.cache[at].used = ++x64_seek.clock;
++    } else {
++        resid_x64_scratch_reset(x64_seek.scratch);
++    }
++    x64_seek.replaying = 1;
++    x64_seek.cycles = 0;
++    x64_seek.ns = 0;
++    return 0;
++}
++
++/* `count` writes (4 bytes each) and `marks` (12 bytes each: LE u32 the
++   write it comes before, LE u64 key; in order), replayed. */
++static int x64_seek_append(const unsigned char *writes, uint32_t count, const unsigned char *marks, uint32_t mark_count)
++{
++    tick_t start = tick_now();
++    uint32_t at = 0, i, before;
++    if (!x64_seek.replaying || !x64_seek.scratch) {
++        return -1;
++    }
++    for (i = 0; i < count; i++) {
++        x64_seek.cycles += (uint64_t)(writes[i * 4] | (writes[i * 4 + 1] << 8));
++    }
++    for (i = 0; i < mark_count; i++) {
++        before = x64_get32(marks + i * 12);
++        if (before < at || before > count) {
++            return -3;
++        }
++        resid_x64_scratch_replay(x64_seek.scratch, writes + at * 4, before - at);
++        at = before;
++        x64_seek_keep(x64_get64(marks + i * 12 + 4));
++    }
++    resid_x64_scratch_replay(x64_seek.scratch, writes + at * 4, count - at);
++    x64_seek.ns += x64_seek_ns(start);
++    return 0;
++}
++
++/* Clocked `cycles` on to where the guest asks; the core prepared for it. */
++static int x64_seek_end(uint32_t cycles)
++{
++    tick_t start = tick_now();
++    void *core;
++    if (!x64_seek.replaying || !x64_seek.scratch) {
++        return -1;
++    }
++    resid_x64_scratch_clock(x64_seek.scratch, cycles);
++    core = resid_x64_core_take(x64_seek.scratch, x64_seek.ready);
++    x64_seek.replaying = 0;
++    if (!core) {
++        return -2;
++    }
++    x64_seek.ready = core;
++    x64_seek.ready_settings = x64_seek.scratch_of;
++    x64_seek.ready_valid = 1;
++    x64_seek.cycles += cycles;
++    x64_seek.ns += x64_seek_ns(start);
++    x64_seek.last_ns = x64_seek.ns;
++    x64_seek.last_cycles = x64_seek.cycles;
++    x64_seek.prepared++;
++    return 0;
++}
++
++/* The last of `count` keys (LE u64 each) kept, X64_SEEK_NONE when none. */
++static uint32_t x64_seek_query(const unsigned char *keys, uint32_t count)
++{
++    uint32_t i;
++    if (!x64_seek_scratch(x64_seek_live())) {
++        return X64_SEEK_NONE;
++    }
++    for (i = count; i > 0; i--) {
++        if (x64_seek_find(x64_get64(keys + (i - 1) * 8)) >= 0) {
++            return i - 1;
++        }
++    }
++    return X64_SEEK_NONE;
++}
++
++static void x64_seek_drop(void)
++{
++    x64_seek.replaying = 0;
++    x64_seek.ready_valid = 0;
++}
++
++/* From the loop's $1E handler: the guest asked with 3. The prepared core
++   into the live chip, once; refused when there is none for this chip. */
++static int x64_seek_put(sound_t *psid)
++{
++    if (!x64_seek.ready_valid || !psid || !sid_x64_engine_is_resid() || resid_x64_settings(psid) != x64_seek.ready_settings) {
++        x64_seek.refused++;
++        return 1;
++    }
++    resid_x64_core_put(psid, x64_seek.ready);
++    x64_seek.ready_valid = 0;
++    x64_seek.puts++;
++    return 1;
++}
++
++#define X64_SEEK_STATUS 88
++
++static void x64_seek_status(unsigned char *out, uint32_t found)
++{
++    memset(out, 0, X64_SEEK_STATUS);
++    x64_put32(out, 1);
++    x64_put32(out + 4, X64_SEEK_STATUS);
++    x64_put32(out + 8, (uint32_t)x64_seek.ready_valid);
++    x64_put32(out + 12, (uint32_t)x64_seek.replaying);
++    x64_put32(out + 16, x64_seek.cached);
++    x64_put32(out + 20, found);
++    x64_put64(out + 24, x64_seek.prepared);
++    x64_put64(out + 32, x64_seek.puts);
++    x64_put64(out + 40, x64_seek.refused);
++    x64_put64(out + 48, x64_seek.last_ns);
++    x64_put64(out + 56, x64_seek.last_cycles);
++    x64_put64(out + 64, x64_seek.kept);
++    x64_put64(out + 72, (uint64_t)resid_x64_core_bytes());
++    x64_put64(out + 80, x64_seek.replaying ? x64_seek.cycles : 0);
++}
+--- a/src/resid/sid.cc
++++ b/src/resid/sid.cc
+@@ -459,8 +459,9 @@
+ 
+ 
+ // ----------------------------------------------------------------------------
+-// x64 (owned): the complete core, taken and put back in memory. Only into
+-// the chip it came from (the voices' sync pointers are this chip's).
++// x64 (owned): the complete core, taken and put back in memory: into the
++// chip it came from, or one set alike (the tracker's seek replays into a
++// scratch chip); the voices' sync pointers are made this chip's again.
+ // ----------------------------------------------------------------------------
+ void SID::x64_take_core(X64Core& core) const
+ {
+@@ -479,6 +480,9 @@
+   for (int i = 0; i < 3; i++) {
+     voice[i] = core.voice[i];
+   }
++  voice[0].set_sync_source(&voice[2]);
++  voice[1].set_sync_source(&voice[0]);
++  voice[2].set_sync_source(&voice[1]);
+   filter = core.filter;
+   bus_value = core.bus_value;
+   bus_value_ttl = core.bus_value_ttl;
+--- a/src/resid/sid.h
++++ b/src/resid/sid.h
+@@ -96,10 +96,11 @@
+   void write_state(const State& state);
+ 
+   // x64 (owned): the chip's complete core in memory, for the SID tracker's
+-  // loop, put back into the chip it was taken from: the voices (oscillator,
+-  // noise and envelope state, pipelines included), the filter (its
+-  // integrators and noise), the bus and the write pipeline. The external
+-  // filter and the resampler are output history and go on.
++  // loop and seek, put back into the chip it was taken from or one set
++  // alike (the seek's scratch chip): the voices (oscillator, noise and
++  // envelope state, pipelines included), the filter (its integrators and
++  // noise), the bus and the write pipeline. The external filter and the
++  // resampler are output history and go on.
+   struct X64Core {
+     Voice voice[3];
+     Filter filter;
+--- a/src/sid/resid.cc
++++ b/src/sid/resid.cc
+@@ -68,6 +68,13 @@
+     /* x64 (owned): which chip and settings this is, for the tracker's loop:
+        a core is put back only into the chip it was taken from, as set. */
+     unsigned long x64_serial;
++
++    /* x64 (owned): the last init's sample rate and clock, for the seek's
++       scratch chip, set as this one; whether that init succeeded; and what
++       it set (model, filter, bias, voice mask, sampling) as one value: a
++       seek's core fits any chip set so, however often it is set again. */
++    int x64_speed, x64_cycles_per_sec, x64_inited;
++    unsigned long long x64_settings;
+ };
+ 
+ static unsigned long resid_x64_serials;
+@@ -100,12 +107,41 @@
+     psid = new sound_t;
+     psid->sid = new reSID::SID;
+     psid->x64_serial = ++resid_x64_serials;
++    psid->x64_speed = psid->x64_cycles_per_sec = psid->x64_inited = 0;
++    psid->x64_settings = 0;
+ 
+     for (i = 0x00; i <= 0x18; i++) {
+         psid->sid->write(i, sidstate[i]);
+     }
+ 
+     return psid;
++}
++
++/* x64 (owned): what an init at these rates sets now (the resources it
++   reads), as one value; 0 when they cannot be read. */
++static unsigned long long resid_x64_fingerprint(int speed, int cycles_per_sec, int factor)
++{
++    int model, filters_enabled, rawoutput, sampling, passband_percentage, gain_percentage, filter_bias_mV, eight;
++    unsigned long long h = 0xcbf29ce484222325ULL;
++    if (resources_get_int("SidFilters", &filters_enabled) < 0 || resources_get_int("SidModel", &model) < 0 ||
++        resources_get_int("SidResidEnableRawOutput", &rawoutput) < 0 || resources_get_int("SidResidSampling", &sampling) < 0) {
++        return 0;
++    }
++    eight = model == 1 || model == 2;
++    if (resources_get_int(eight ? "SidResid8580Passband" : "SidResidPassband", &passband_percentage) < 0 ||
++        resources_get_int(eight ? "SidResid8580Gain" : "SidResidGain", &gain_percentage) < 0 ||
++        resources_get_int(eight ? "SidResid8580FilterBias" : "SidResidFilterBias", &filter_bias_mV) < 0) {
++        return 0;
++    }
++    const long long values[] = { model, filters_enabled, rawoutput, sampling, passband_percentage, gain_percentage,
++                                 filter_bias_mV, speed, cycles_per_sec, factor };
++    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
++        for (int b = 0; b < 8; b++) {
++            h ^= (unsigned long long)((values[v] >> (b * 8)) & 0xff);
++            h *= 0x100000001b3ULL;
++        }
++    }
++    return h ? h : 1;
+ }
+ 
+ static int resid_init(sound_t *psid, int speed, int cycles_per_sec, int factor)
+@@ -118,6 +154,9 @@
+     int rawoutput;
+ 
+     psid->x64_serial = ++resid_x64_serials;
++    psid->x64_speed = speed;
++    psid->x64_cycles_per_sec = cycles_per_sec;
++    psid->x64_inited = 0;
+     if (resources_get_int("SidFilters", &filters_enabled) < 0) {
+         return 0;
+     }
+@@ -243,6 +282,8 @@
+                 speed, method_text,
+                 rawoutput ? ", raw debug output enabled": "");
+ 
++    psid->x64_settings = resid_x64_fingerprint(speed, cycles_per_sec, factor);
++    psid->x64_inited = 1;
+     return 1;
+ }
+ 
+@@ -478,9 +519,70 @@
+     return psid->x64_serial;
+ }
+ 
++unsigned long long resid_x64_settings(sound_t *psid)
++{
++    return psid->x64_inited ? psid->x64_settings : 0;
++}
++
++unsigned long long resid_x64_settings_now(sound_t *psid)
++{
++    return psid->x64_inited ? resid_x64_fingerprint(psid->x64_speed, psid->x64_cycles_per_sec, psid->factor) : 0;
++}
++
+ int resid_x64_probe(sound_t *psid, int *out, int capacity)
+ {
+     return psid->sid->x64_probe(out, capacity);
++}
++
++/* x64 (owned): the SID tracker's seek. A scratch chip set as `live` was at
++   its last init (model, filter and its bias, voice mask, sampling), never
++   heard: a song's SID writes are replayed into it, cycle by cycle as the
++   live chip's resampling clocks it, and its core then put into the live
++   chip. NULL when the live chip's init did not succeed. */
++sound_t *resid_x64_scratch_open(sound_t *live)
++{
++    uint8_t zeros[0x20] = {0};
++    sound_t *scratch;
++    if (!live || !live->x64_inited) {
++        return NULL;
++    }
++    scratch = resid_open(zeros);
++    if (!resid_init(scratch, live->x64_speed, live->x64_cycles_per_sec, live->factor)) {
++        resid_close(scratch);
++        return NULL;
++    }
++    return scratch;
++}
++
++void resid_x64_scratch_close(sound_t *scratch)
++{
++    resid_close(scratch);
++}
++
++void resid_x64_scratch_reset(sound_t *scratch)
++{
++    scratch->sid->reset();
++}
++
++/* `count` writes of 4 bytes each (cycles to clock before it, LE u16; the
++   register; the value) into the scratch chip, each after its cycles. */
++void resid_x64_scratch_replay(sound_t *scratch, const unsigned char *writes, uint32_t count)
++{
++    reSID::SID *sid = scratch->sid;
++    for (uint32_t i = 0; i < count; i++, writes += 4) {
++        for (unsigned int cycles = writes[0] | (writes[1] << 8); cycles; cycles--) {
++            sid->clock();
++        }
++        sid->write(writes[2], writes[3]);
++    }
++}
++
++void resid_x64_scratch_clock(sound_t *scratch, uint32_t cycles)
++{
++    reSID::SID *sid = scratch->sid;
++    for (; cycles; cycles--) {
++        sid->clock();
++    }
+ }
+ 
+ sid_engine_t resid_hooks =
+--- a/src/sid/resid.h
++++ b/src/sid/resid.h
+@@ -42,4 +42,19 @@
+ unsigned long resid_x64_serial(struct sound_s *psid);
+ int resid_x64_probe(struct sound_s *psid, int *out, int capacity);
+ 
++/* x64 (owned): the SID tracker's seek. A scratch chip set as the live one
++   (NULL when it cannot be), never heard; reset; a song's SID writes (4
++   bytes each: LE u16 cycles before it, register, value) replayed into it
++   cycle by cycle; clocked on. Its cores go into the live chip through
++   resid_x64_core_take and resid_x64_core_put. */
++/* What its last init set, and what one at its rates would set now (a
++   setting changed and not yet applied), as one value; 0: none. */
++unsigned long long resid_x64_settings(struct sound_s *psid);
++unsigned long long resid_x64_settings_now(struct sound_s *psid);
++struct sound_s *resid_x64_scratch_open(struct sound_s *live);
++void resid_x64_scratch_close(struct sound_s *scratch);
++void resid_x64_scratch_reset(struct sound_s *scratch);
++void resid_x64_scratch_replay(struct sound_s *scratch, const unsigned char *writes, uint32_t count);
++void resid_x64_scratch_clock(struct sound_s *scratch, uint32_t cycles);
++
+ #endif

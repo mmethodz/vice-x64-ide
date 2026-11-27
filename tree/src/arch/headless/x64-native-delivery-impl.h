@@ -1,13 +1,14 @@
 /* Included once after the core APIs. GPL-2.0-or-later, like VICE.
- * Fixed LE bytes, aligned Windows Interlocked64, no native pointer wire ABI.
- * Private paging-file section. The creator owns mapping/reader lease lifetime.
+ * Fixed LE bytes, aligned 64-bit atomics, no native pointer wire ABI.
+ * Private host page (x64-native-shared.h). The creator owns mapping/reader
+ * lease lifetime.
  */
 #include "x64-native-delivery.h"
 #include "x64-native-audio-host.h"
+#include "x64-native-shared.h"
 #include <stdlib.h>
 #include <string.h>
-#ifdef WINDOWS_COMPILE
-#include <windows.h>
+#ifdef X64_NATIVE_SHARED
 #define X64_DLY_TOTAL UINT64_C(12653184)
 #define X64_DLY_FRAME_OFFSET 4096
 #define X64_DLY_FRAME_STRIDE 4194432
@@ -52,16 +53,15 @@ static void x64_dly_put64(unsigned char *p, uint64_t value)
 }
 static uint64_t x64_dly_load(size_t offset)
 {
-    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(x64_dly_view + offset), 0, 0);
+    return x64_native_shared_load(x64_dly_view + offset);
 }
 static void x64_dly_store(size_t offset, uint64_t value)
 {
-    InterlockedExchange64((volatile LONG64 *)(x64_dly_view + offset), (LONG64)value);
+    x64_native_shared_store(x64_dly_view + offset, value);
 }
 static int x64_dly_cas(size_t offset, uint64_t expected, uint64_t value)
 {
-    return (uint64_t)InterlockedCompareExchange64(
-        (volatile LONG64 *)(x64_dly_view + offset), (LONG64)value, (LONG64)expected) == expected;
+    return x64_native_shared_cas(x64_dly_view + offset, expected, value);
 }
 static void x64_dly_add_drop(uint64_t *counter, uint64_t count, size_t offset)
 {
@@ -111,18 +111,9 @@ static void x64_dly_invalidate(void)
 
 void x64_native_delivery_prepare(uint64_t epoch, uint64_t generation, int paused)
 {
-#ifdef WINDOWS_COMPILE
-    const char *name = getenv("X64_NATIVE_DELIVERY");
-    const unsigned char *p;
-    HANDLE mapping;
+#ifdef X64_NATIVE_SHARED
     size_t i;
-    if (!name || !*name) return;
-    for (p = (const unsigned char *)name; *p; ++p) if (*p < 32 || *p > 126) return;
-    mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
-    if (!mapping) return;
-    x64_dly_view = (unsigned char *)MapViewOfFile(mapping,
-        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)X64_DLY_TOTAL);
-    CloseHandle(mapping);
+    x64_dly_view = x64_native_shared_open("X64_NATIVE_DELIVERY", (size_t)X64_DLY_TOTAL);
     if (!x64_dly_view) return;
     if ((uintptr_t)x64_dly_view % 64) goto rejected;
     if (memcmp(x64_dly_view, "X64DLY01", 8) ||
@@ -146,14 +137,14 @@ void x64_native_delivery_prepare(uint64_t epoch, uint64_t generation, int paused
     x64_dly_invalidate();
     return;
 rejected:
-    UnmapViewOfFile(x64_dly_view); x64_dly_view = NULL;
+    x64_native_shared_close(x64_dly_view, (size_t)X64_DLY_TOTAL); x64_dly_view = NULL;
 #else
     (void)epoch; (void)generation; (void)paused;
 #endif
 }
 int x64_native_delivery_available(void)
 {
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     return x64_dly_active();
 #else
     return 0;
@@ -161,7 +152,7 @@ int x64_native_delivery_available(void)
 }
 uint64_t x64_native_delivery_runtime(void)
 {
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     return x64_dly_active() ? x64_dly_runtime : 0;
 #else
     return 0;
@@ -170,14 +161,14 @@ uint64_t x64_native_delivery_runtime(void)
 void x64_native_delivery_poll(void)
 {
     x64_native_audio_host_safe_point();
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     (void)x64_dly_active();
 #endif
 }
 void x64_native_delivery_context(uint64_t epoch, uint64_t generation, int paused, int invalidate)
 {
     x64_native_audio_host_context(epoch, generation, paused, invalidate);
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     if (!x64_dly_active()) return;
     if (epoch != x64_dly_epoch || generation != x64_dly_apply || !!paused != x64_dly_paused || invalidate) {
         x64_dly_epoch = epoch; x64_dly_apply = generation; x64_dly_paused = !!paused;
@@ -190,11 +181,11 @@ void x64_native_delivery_context(uint64_t epoch, uint64_t generation, int paused
 void x64_native_delivery_audio_reset(void)
 {
     x64_native_audio_host_reset();
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     x64_dly_invalidate();
 #endif
 }
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
 static void x64_dly_publish_frame(const uint8_t *pixels, uint32_t width, uint32_t height,
     uint64_t frame, uint64_t observed_clock)
 {
@@ -249,7 +240,7 @@ static void x64_dly_republish(void)
 #endif
 void x64_native_delivery_frame(const uint8_t *pixels, uint32_t width, uint32_t height, uint64_t frame)
 {
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     if (!x64_dly_active() || !pixels || !width || !height || width > 1024 || height > 1024) return;
     x64_dly_last_render_valid = 1;
     x64_dly_last_render_epoch = x64_dly_epoch; x64_dly_last_render_apply = x64_dly_apply;
@@ -263,7 +254,7 @@ void x64_native_delivery_frame(const uint8_t *pixels, uint32_t width, uint32_t h
 void x64_native_delivery_audio(const int16_t *samples, size_t count, uint32_t rate, uint32_t channels)
 {
     x64_native_audio_host_submit(samples, count, rate, channels);
-#ifdef WINDOWS_COMPILE
+#ifdef X64_NATIVE_SHARED
     uint64_t write, read, available;
     size_t frames, accepted, i;
     if (!x64_dly_active() || !samples || !count || !rate || channels < 1 || channels > 2 || count % channels) return;

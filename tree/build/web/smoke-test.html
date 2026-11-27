@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Web64 (VICE Port) by Mika Jussila</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10110f; color: #ece7d8; }
+    html, body { height: 100%; overflow: hidden; }
+    body { margin: 0; min-height: 100vh; }
+    .vice-app-shell { height: 100vh; min-height: 0; display: grid; grid-template-rows: 44px 48px minmax(0, 1fr) 34px; background: #171815; border: 1px solid #3d4038; box-sizing: border-box; }
+    .vice-titlebar, .vice-toolbar, .vice-statusbar { min-width: 0; display: flex; align-items: center; border-bottom: 1px solid #3d4038; background: #20221e; }
+    .vice-titlebar { justify-content: space-between; padding: 0 16px; }
+    .vice-title { font-weight: 700; }
+    .vice-run-status { color: #a6d789; font-variant-numeric: tabular-nums; }
+    .vice-toolbar { gap: 8px; padding: 7px 10px; overflow: visible; }
+    select, input, button, summary, .vice-file-control, .vice-audio-toggle, .vice-gamepad-toggle { min-height: 30px; max-width: 100%; box-sizing: border-box; border: 1px solid #56594f; border-radius: 4px; background: #121310; color: #ece7d8; padding: 0 9px; font: inherit; }
+    button, summary, .vice-file-control { cursor: pointer; background: #2d4f45; }
+    button:disabled { cursor: default; opacity: 0.45; }
+    button:hover:not(:disabled), summary:hover, .vice-file-control:hover { background: #376555; }
+    .vice-menu { position: relative; }
+    .vice-menu summary { display: inline-flex; align-items: center; list-style: none; }
+    .vice-menu summary::-webkit-details-marker { display: none; }
+    .vice-menu[open] { z-index: 4; }
+    .vice-menu[open] summary { background: #376555; }
+    .vice-menu[open]::after { content: ""; position: fixed; inset: 0; z-index: -1; }
+    .vice-menu > button { position: absolute; left: 0; min-width: 132px; }
+    .vice-menu > button:nth-of-type(1) { top: 34px; }
+    .vice-menu > button:nth-of-type(2) { top: 68px; }
+    .vice-file-control, .vice-audio-toggle, .vice-gamepad-toggle { display: inline-flex; align-items: center; gap: 8px; }
+    .vice-file-control input { display: none; }
+    .vice-audio-toggle, .vice-gamepad-toggle { border-color: transparent; background: transparent; }
+    input[type="range"] { width: 100%; padding: 0; }
+    .vice-workspace { min-height: 0; overflow: hidden; display: grid; grid-template-columns: minmax(360px, 1fr) minmax(278px, 360px); border-bottom: 1px solid #3d4038; }
+    .vice-screen-frame { position: relative; min-width: 0; min-height: 0; overflow: auto; display: flex; align-items: center; justify-content: center; background: #0a0b09; padding: 14px; border-right: 1px solid #3d4038; }
+    .vice-fullscreen-exit { display: none; position: absolute; top: 16px; right: 16px; z-index: 5; width: 42px; height: 42px; min-height: 42px; align-items: center; justify-content: center; border-radius: 50%; border-color: rgba(255, 255, 255, 0.32); background: rgba(8, 9, 8, 0.72); color: #f1f0e8; font-weight: 700; opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
+    .vice-screen-frame:fullscreen, .vice-screen-frame:-webkit-full-screen { width: 100vw; height: 100vh; padding: 0; border: 0; overflow: hidden; background: #000; cursor: none; }
+    .vice-screen-frame:fullscreen canvas, .vice-screen-frame:-webkit-full-screen canvas { max-width: 100vw; max-height: 100vh; border: 0; }
+    .vice-screen-frame:fullscreen .vice-fullscreen-exit, .vice-screen-frame:-webkit-full-screen .vice-fullscreen-exit { display: flex; }
+    .vice-screen-frame:fullscreen[data-controls-visible="1"], .vice-screen-frame:-webkit-full-screen[data-controls-visible="1"] { cursor: default; }
+    .vice-screen-frame:fullscreen[data-controls-visible="1"] .vice-fullscreen-exit, .vice-screen-frame:-webkit-full-screen[data-controls-visible="1"] .vice-fullscreen-exit { opacity: 1; pointer-events: auto; }
+    canvas { display: block; flex: 0 0 auto; width: auto; height: auto; max-width: none; max-height: none; background: #050607; image-rendering: pixelated; border: 1px solid #3d4038; outline: none; }
+    canvas:focus { border-color: #a6d789; box-shadow: 0 0 0 2px rgba(166, 215, 137, 0.25); }
+    .vice-panel { min-width: 0; min-height: 0; overflow: auto; display: grid; align-content: start; gap: 14px; padding: 14px; background: #171815; }
+    .vice-panel-section { min-width: 0; display: grid; gap: 8px; padding-bottom: 12px; border-bottom: 1px solid #34372f; }
+    .vice-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #d8c46b; font-size: 12px; text-transform: uppercase; letter-spacing: 0; font-weight: 700; }
+    .vice-drive-grid { grid-template-columns: 1fr 1fr; gap: 12px; }
+    .vice-drive-card { min-width: 0; display: grid; gap: 8px; }
+    .vice-drive-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ece7d8; font-variant-numeric: tabular-nums; }
+    .vice-drive-position { color: #b9bba8; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .vice-drive-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .vice-inline-row { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .vice-input-row { flex-wrap: nowrap; }
+    .vice-input-row select { flex: 1 1 auto; min-width: 0; }
+    .vice-input-row button { flex: 0 0 auto; white-space: nowrap; }
+    .vice-state-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+    .vice-state-row > button, .vice-state-row > .vice-file-control { width: 100%; justify-content: center; }
+    .vice-led { display: inline-flex; align-items: center; gap: 5px; color: #85877d; font-size: 11px; }
+    .vice-led::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #262823; border: 1px solid #56594f; }
+    .vice-led[data-active="1"] { color: #ff8f86; }
+    .vice-led[data-active="1"]::before { background: #d74242; border-color: #ff8f86; box-shadow: 0 0 9px rgba(215, 66, 66, 0.72); }
+    .vice-led[data-mounted="1"][data-active="0"]::before { background: #4c2626; border-color: #8c4a45; }
+    .vice-settings-panel summary { width: max-content; }
+    .vice-resource-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+    [data-vice-resource-name], [data-vice-resource-value] { width: 100%; }
+    [data-vice-media-drawer], pre { max-height: 18vh; min-height: 68px; padding: 10px; margin: 0; background: #11120f; border: 1px solid #3d4038; border-radius: 4px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+    .vice-statusbar { gap: 12px; padding: 0 12px; overflow: hidden; white-space: nowrap; color: #b9bba8; font-size: 13px; font-variant-numeric: tabular-nums; }
+    @media (max-width: 860px) { html, body { overflow: auto; } .vice-app-shell { height: auto; min-height: 100vh; grid-template-rows: auto auto auto auto; } .vice-titlebar, .vice-toolbar { flex-wrap: wrap; min-height: 44px; } .vice-workspace { grid-template-columns: 1fr; overflow: visible; } .vice-screen-frame { border-right: 0; border-bottom: 1px solid #3d4038; } .vice-drive-grid { grid-template-columns: 1fr; } .vice-resource-row { grid-template-columns: 1fr; } .vice-panel { overflow: visible; } .vice-statusbar { white-space: normal; padding: 8px 12px; } }
+  </style>
+</head>
+<body>
+  <div id="app">loading Web64 shell 2026-06-14.6</div>
+  <script type="module">
+    const root = document.getElementById('app');
+    root.textContent = 'starting Web64 page';
+
+    window.addEventListener('error', (event) => {
+      root.innerHTML = `<pre>browser error:\n${event.message}\n${event.filename || ''}:${event.lineno || ''}:${event.colno || ''}</pre>`;
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+      const reason = event.reason;
+      root.innerHTML = `<pre>startup rejection:\n${String(reason && reason.stack || reason)}</pre>`;
+    });
+
+    const modulePath = new URL('./out/build/src/x64sc.js', location.href);
+    const wasmBasePath = new URL('./out/build/src/', location.href);
+    const wasmStartupTimeoutMs = 30000;
+    const moduleImportTimeoutMs = 10000;
+    const moduleStamp = '20260614-9';
+
+    function setStatus(message) {
+      root.textContent = message;
+    }
+
+    function withTimeout(promise, timeoutMs, message) {
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    async function preflightModule(path) {
+      const url = new URL(path, location.href);
+      const response = await fetch(url.href, { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`${path} returned HTTP ${response.status}`);
+      }
+      const type = response.headers.get('content-type') || '';
+      if (!type.includes('javascript')) {
+        throw new Error(`${path} was served as ${type || 'unknown content-type'}`);
+      }
+      return url;
+    }
+
+    async function importModule(path) {
+      setStatus(`loading ${path}`);
+      const url = await preflightModule(path);
+      url.searchParams.set('stamp', moduleStamp);
+      try {
+        return await withTimeout(import(url.href), moduleImportTimeoutMs, `importing ${path} exceeded ${moduleImportTimeoutMs / 1000}s`);
+      } catch (error) {
+        throw new Error(`failed to import ${path}: ${error && error.message || error}`);
+      }
+    }
+
+    async function loadModule() {
+      setStatus(`preflighting ${modulePath.pathname}`);
+      const response = await fetch(modulePath.href, { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`${modulePath.pathname} returned HTTP ${response.status}`);
+      }
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('javascript')) {
+        throw new Error(`${modulePath.pathname} was served as ${contentType || 'unknown content-type'}`);
+      }
+      setStatus(`loading ${modulePath.pathname}`);
+      const moduleUrl = new URL(modulePath.href);
+      moduleUrl.searchParams.set('stamp', moduleStamp);
+      const imported = await import(moduleUrl.href);
+      const createModule = imported.default || imported;
+      if (typeof createModule !== 'function') {
+        throw new TypeError('expected an Emscripten module factory export');
+      }
+      setStatus('instantiating VICE WebAssembly module');
+      return withTimeout(createModule({
+        noInitialRun: true,
+        locateFile: (path) => {
+          const url = new URL(path, wasmBasePath);
+          url.searchParams.set('stamp', moduleStamp);
+          return url.href;
+        },
+        print: console.log,
+        printErr: console.error
+      }), wasmStartupTimeoutMs, `VICE WebAssembly startup exceeded ${wasmStartupTimeoutMs / 1000}s`);
+    }
+
+    async function createRuntime() {
+      const useWorker = new URLSearchParams(location.search).get('worker') !== '0' && typeof Worker === 'function';
+      if (useWorker) {
+        try {
+          setStatus('starting VICE worker runtime');
+          const { createViceWorkerRuntimeClient } = await importModule('./worker-runtime-client.mjs');
+          return await createViceWorkerRuntimeClient({
+            moduleUrl: modulePath.href,
+            wasmBaseUrl: wasmBasePath.href,
+            stamp: moduleStamp,
+            machine: 'c64sc',
+            persistMedia: false,
+            workerInitTimeoutMs: 12000,
+            onStatus: (message) => setStatus(message)
+          });
+        } catch (error) {
+          console.warn('worker runtime failed, falling back to main thread runtime', error);
+          setStatus(`worker failed, falling back: ${error && error.message || error}`);
+        }
+      }
+      const { createViceEmulator } = await importModule('./runtime-api.mjs');
+      return createViceEmulator(await loadModule(), { machine: 'c64sc', persistMedia: false });
+    }
+
+    try {
+      setStatus('loading browser runtime modules');
+      for (const path of [
+        './audio-pipeline.mjs',
+        './input-controls.mjs',
+        './machine-catalog.mjs',
+        './media-persistence.mjs',
+        './monitor-debugger.mjs',
+        './platform-abstraction.mjs',
+        './session-manager.mjs',
+        './shared-audio-ring.mjs',
+        './video-renderer.mjs'
+      ]) {
+        await importModule(path);
+      }
+      const { createViceWebAppShell } = await importModule('./app-shell.mjs');
+      const runtime = await createRuntime();
+      window.viceRuntime = runtime;
+      const shell = createViceWebAppShell({ runtime }).mount(root);
+      window.viceShell = shell;
+      runtime.bindVideoTarget(shell.elements.screen, { width: 384, height: 272 });
+      await shell.boot();
+      shell.refresh();
+    } catch (error) {
+      console.error(error);
+      root.innerHTML = `<pre>${String(error && error.stack || error)}</pre>`;
+    }
+  </script>
+</body>
+</html>

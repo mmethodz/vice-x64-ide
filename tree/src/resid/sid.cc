@@ -459,6 +459,62 @@ void SID::write_state(const State& state)
 
 
 // ----------------------------------------------------------------------------
+// x64 (owned): the complete core, taken and put back in memory: into the
+// chip it came from, or one set alike (the tracker's seek replays into a
+// scratch chip); the voices' sync pointers are made this chip's again.
+// ----------------------------------------------------------------------------
+void SID::x64_take_core(X64Core& core) const
+{
+  for (int i = 0; i < 3; i++) {
+    core.voice[i] = voice[i];
+  }
+  core.filter = filter;
+  core.bus_value = bus_value;
+  core.bus_value_ttl = bus_value_ttl;
+  core.write_pipeline = write_pipeline;
+  core.write_address = write_address;
+}
+
+void SID::x64_put_core(const X64Core& core)
+{
+  for (int i = 0; i < 3; i++) {
+    voice[i] = core.voice[i];
+  }
+  voice[0].set_sync_source(&voice[2]);
+  voice[1].set_sync_source(&voice[0]);
+  voice[2].set_sync_source(&voice[1]);
+  filter = core.filter;
+  bus_value = core.bus_value;
+  bus_value_ttl = core.bus_value_ttl;
+  write_pipeline = core.write_pipeline;
+  write_address = core.write_address;
+}
+
+int SID::x64_probe(int* out, int capacity) const
+{
+  int n = 0;
+#define X64_PROBE(value) do { if (n < capacity) { out[n] = (int)(value); } n++; } while (0)
+  for (int i = 0; i < 3; i++) {
+    const WaveformGenerator& w = voice[i].wave;
+    const EnvelopeGenerator& e = voice[i].envelope;
+    X64_PROBE(w.accumulator); X64_PROBE(w.shift_register); X64_PROBE(w.shift_register_reset);
+    X64_PROBE(w.shift_pipeline); X64_PROBE(w.pulse_output); X64_PROBE(w.noise_output);
+    X64_PROBE(w.tri_saw_pipeline); X64_PROBE(w.osc3); X64_PROBE(w.waveform_output);
+    X64_PROBE(w.floating_output_ttl);
+    X64_PROBE(e.rate_counter); X64_PROBE(e.rate_period); X64_PROBE(e.exponential_counter);
+    X64_PROBE(e.exponential_counter_period); X64_PROBE(e.envelope_counter); X64_PROBE(e.envelope_pipeline);
+    X64_PROBE(e.exponential_pipeline); X64_PROBE(e.state_pipeline); X64_PROBE(e.hold_zero);
+    X64_PROBE(e.state); X64_PROBE(e.next_state);
+  }
+  X64_PROBE(bus_value); X64_PROBE(bus_value_ttl); X64_PROBE(write_pipeline);
+  X64_PROBE(filter.Vhp); X64_PROBE(filter.Vbp); X64_PROBE(filter.Vbp_x); X64_PROBE(filter.Vbp_vc);
+  X64_PROBE(filter.Vlp); X64_PROBE(filter.Vlp_x); X64_PROBE(filter.Vlp_vc);
+#undef X64_PROBE
+  return n;
+}
+
+
+// ----------------------------------------------------------------------------
 // Mask for voices routed into the filter / audio output stage.
 // Used to physically connect/disconnect EXT IN, and for test purposed
 // (voice muting).

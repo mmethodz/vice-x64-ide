@@ -1,0 +1,498 @@
+--- /dev/null
++++ b/src/arch/headless/x64-native-checkpoint-impl.h
+@@ -0,0 +1,132 @@
++/* The SID tracker's loop (x64 ST3, X11): one checkpoint of the helper's
++ * musical state, in memory. GPL-2.0-or-later, like VICE. Included once by
++ * x64-native-host-impl.h.
++ *
++ * Armed by the host (op 64), the guest asks at the SID's unused register
++ * $1E: 1 takes the checkpoint, 2 puts it back. Both happen inside that
++ * write, the chip brought up to its cycle: no pause, file, helper restart,
++ * reset or compilation, and no gap in the emulation or its sound.
++ *
++ * Taken: all 64K of RAM and the chip's complete core (reSID's voices with
++ * their oscillator, noise and envelope state and pipelines, the filter with
++ * its integrators and noise, the bus and the write pipeline). Put back: the
++ * RAM but its kept ranges ($0000-$0001, the stack page and those the host
++ * names, such as its driver's controls) and the core, into the chip it came
++ * from as it was set. The CPU, the CIAs, the VIC-II, the clock and the
++ * chip's output history (its external filter and resampler) go on: the
++ * loop's time runs on and its sound has no gap. One checkpoint of a fixed
++ * size: bounded. A new program drops it. Unarmed, $1E is the chip's.
++ */
++#include "mem.h"
++#include "sound.h"
++#include "sid/sid.h"
++#include "sid/resid.h"
++#include "arch/shared/archdep_tick.h"
++
++#define X64_CHECKPOINT_KEEPS 8
++#define X64_CHECKPOINT_KEPT_BYTES 4096
++#define X64_CHECKPOINT_PROBE 96
++
++static struct {
++    int armed, valid;
++    unsigned int keeps;
++    uint16_t keep_from[X64_CHECKPOINT_KEEPS], keep_to[X64_CHECKPOINT_KEEPS];
++    void *core;
++    unsigned long serial;
++    uint64_t captures, restores, refused, last_ns, max_ns;
++    uint8_t ram[0x10000];
++    uint8_t kept[X64_CHECKPOINT_KEPT_BYTES];
++} x64_checkpoint;
++
++/* `count` host ranges as LE u32 pairs (from, to: inclusive), validated by
++ * the caller; the CPU port and the stack page are always kept. */
++static void x64_checkpoint_arm(uint32_t count, const unsigned char *ranges)
++{
++    uint32_t i;
++    x64_checkpoint.keep_from[0] = 0x0000; x64_checkpoint.keep_to[0] = 0x0001;
++    x64_checkpoint.keep_from[1] = 0x0100; x64_checkpoint.keep_to[1] = 0x01ff;
++    for (i = 0; i < count; i++) {
++        const unsigned char *r = ranges + i * 8;
++        x64_checkpoint.keep_from[i + 2] = (uint16_t)(r[0] | (r[1] << 8));
++        x64_checkpoint.keep_to[i + 2] = (uint16_t)(r[4] | (r[5] << 8));
++    }
++    x64_checkpoint.keeps = count + 2;
++    x64_checkpoint.valid = 0;
++    x64_checkpoint.armed = 1;
++}
++
++static void x64_checkpoint_disarm(void)
++{
++    x64_checkpoint.armed = 0;
++    x64_checkpoint.valid = 0;
++    if (x64_checkpoint.core) {
++        resid_x64_core_free(x64_checkpoint.core);
++        x64_checkpoint.core = NULL;
++    }
++}
++
++/* A new program: what was taken belongs to the one before. */
++static void x64_checkpoint_dropped(void)
++{
++    x64_checkpoint.valid = 0;
++}
++
++static size_t x64_checkpoint_bytes(void)
++{
++    return sizeof(x64_checkpoint.ram) + sizeof(x64_checkpoint.kept) + resid_x64_core_bytes();
++}
++
++/* From sound_store: the chip's register $1E written with `command`. True
++ * when the loop took it. */
++int x64_checkpoint_store(sound_t *psid, uint8_t command)
++{
++    tick_t start;
++    uint64_t ns;
++    unsigned int i;
++    size_t at;
++    if (!x64_checkpoint.armed || (command != 1 && command != 2)) {
++        return 0;
++    }
++    start = tick_now();
++    if (!psid || !sid_x64_engine_is_resid()) {
++        x64_checkpoint.refused++;
++        return 1;
++    }
++    if (command == 1) {
++        void *core = resid_x64_core_take(psid, x64_checkpoint.core);
++        if (!core) {
++            x64_checkpoint.valid = 0;
++            x64_checkpoint.refused++;
++            return 1;
++        }
++        x64_checkpoint.core = core;
++        memcpy(x64_checkpoint.ram, mem_ram, sizeof(x64_checkpoint.ram));
++        x64_checkpoint.serial = resid_x64_serial(psid);
++        x64_checkpoint.valid = 1;
++        x64_checkpoint.captures++;
++    } else {
++        if (!x64_checkpoint.valid || resid_x64_serial(psid) != x64_checkpoint.serial) {
++            x64_checkpoint.refused++;
++            return 1;
++        }
++        for (i = 0, at = 0; i < x64_checkpoint.keeps; i++) {
++            size_t length = (size_t)x64_checkpoint.keep_to[i] - x64_checkpoint.keep_from[i] + 1;
++            memcpy(x64_checkpoint.kept + at, mem_ram + x64_checkpoint.keep_from[i], length);
++            at += length;
++        }
++        memcpy(mem_ram, x64_checkpoint.ram, sizeof(x64_checkpoint.ram));
++        for (i = 0, at = 0; i < x64_checkpoint.keeps; i++) {
++            size_t length = (size_t)x64_checkpoint.keep_to[i] - x64_checkpoint.keep_from[i] + 1;
++            memcpy(mem_ram + x64_checkpoint.keep_from[i], x64_checkpoint.kept + at, length);
++            at += length;
++        }
++        resid_x64_core_put(psid, x64_checkpoint.core);
++        x64_checkpoint.restores++;
++    }
++    ns = (uint64_t)(tick_t)(tick_now() - start) * UINT64_C(1000000000) / (uint64_t)tick_per_second();
++    x64_checkpoint.last_ns = ns;
++    if (ns > x64_checkpoint.max_ns) {
++        x64_checkpoint.max_ns = ns;
++    }
++    return 1;
++}
+--- a/src/arch/headless/x64-native-host-impl.h
++++ b/src/arch/headless/x64-native-host-impl.h
+@@ -11,6 +11,7 @@
+ #include "x64-native-launch-permit.h"
+ #include "x64-native-audio-host-impl.h"
+ #include "x64-native-delivery-impl.h"
++#include "x64-native-checkpoint-impl.h"
+ #if defined(ENABLE_PROFILER) && ENABLE_PROFILER
+ #include "c64/x64-profiler-native.h"
+ int vice_web_profiler_control(int command, int frames, int capacity, uint32_t epoch);
+@@ -227,6 +228,7 @@
+         vice_web_profiler_control(4, 0, 0, info[6]);
+     }
+ #endif
++    x64_checkpoint_dropped();
+     x64_native_epoch++;
+     x64_native_generation = x64_native_pending_generation;
+     x64_native_delivery_context(x64_native_epoch, x64_native_generation, x64_native_is_stopped(), 1);
+@@ -302,6 +304,7 @@
+             features |= (UINT64_C(1) << 13) | (UINT64_C(1) << 14) | (UINT64_C(1) << 15);
+             bitmap |= (UINT64_C(1) << 44) | (UINT64_C(1) << 45) | (UINT64_C(1) << 46) |
+                 (UINT64_C(1) << 47) | (UINT64_C(1) << 48);
++            features |= UINT64_C(1) << 16; /* the SID tracker's loop checkpoint, op 64 */
+             memset(small, 0, 96);
+             x64_put32(small, 1); x64_put32(small + 4, 96); x64_put32(small + 8, 2);
+             x64_put64(small + 16, features);
+@@ -313,6 +316,7 @@
+             x64_put32(small + 44, delivery ? 3 : 0); x64_put32(small + 48, delivery ? 16384 : 0);
+             x64_put32(small + 52, 2); x64_put32(small + 56, 16 * 1024 * 1024);
+             x64_put64(small + 64, bitmap);
++            x64_put64(small + 72, UINT64_C(1)); /* op 64 */
+             x64_put32(small + 80, X64_NATIVE_MAX_INPUT); x64_put32(small + 84, X64_NATIVE_MAX_OUTPUT);
+             x64_native_reply(op, request, 0, small, 96); return;
+         }
+@@ -708,6 +712,54 @@
+              * it must not execute an extra instruction before acknowledgment. */
+             if (vice_web_monitor_step_instruction() < 0) exit(EXIT_FAILURE);
+             goto deferred;
++        }
++        case 64: {
++            /* The SID tracker's loop checkpoint: 0 arm with the host's kept
++             * ranges (count, then from/to pairs), 1 disarm, 2 status, 3 the
++             * chip's core as integers (brought up to this cycle; at a stop). */
++            uint32_t action, count, i, kept = 258;
++            int bad = 0;
++            if (n < 4) break;
++            action = x64_get32(p);
++            if (action == 0) {
++                if (n < 8) break;
++                count = x64_get32(p + 4);
++                if (count > X64_CHECKPOINT_KEEPS - 2 || n != 8 + count * 8) break;
++                for (i = 0; i < count; i++) {
++                    uint32_t from = x64_get32(p + 8 + i * 8), to = x64_get32(p + 12 + i * 8);
++                    if (from > to || to > 0xffff) bad = 1;
++                    else kept += to - from + 1;
++                }
++                if (bad || kept > X64_CHECKPOINT_KEPT_BYTES) break;
++                x64_checkpoint_arm(count, p + 8);
++            } else if (action == 1) {
++                if (n != 4) break;
++                x64_checkpoint_disarm();
++            } else if (action == 3) {
++                int values[X64_CHECKPOINT_PROBE];
++                unsigned char bytes[X64_CHECKPOINT_PROBE * 4];
++                int got;
++                if (n != 4) break;
++                if (!sid_x64_engine_is_resid() || !sound_get_psid(0)) { result = -4; goto failed; }
++                sound_x64_sync();
++                got = resid_x64_probe(sound_get_psid(0), values, X64_CHECKPOINT_PROBE);
++                if (got < 0 || got > X64_CHECKPOINT_PROBE) { result = -5; goto failed; }
++                for (i = 0; i < (uint32_t)got; i++) x64_put32(bytes + i * 4, (uint32_t)values[i]);
++                x64_native_reply(op, request, 0, bytes, (uint32_t)got * 4); return;
++            } else if (action != 2 || n != 4) break;
++            memset(small, 0, 72);
++            x64_put32(small, 1); x64_put32(small + 4, 72);
++            x64_put32(small + 8, (uint32_t)x64_checkpoint.armed);
++            x64_put32(small + 12, (uint32_t)x64_checkpoint.valid);
++            x64_put32(small + 16, (uint32_t)sid_x64_engine_is_resid());
++            x64_put32(small + 20, x64_checkpoint.armed ? x64_checkpoint.keeps : 0);
++            x64_put64(small + 24, x64_checkpoint.captures);
++            x64_put64(small + 32, x64_checkpoint.restores);
++            x64_put64(small + 40, x64_checkpoint.refused);
++            x64_put64(small + 48, x64_checkpoint.last_ns);
++            x64_put64(small + 56, x64_checkpoint.max_ns);
++            x64_put64(small + 64, (uint64_t)x64_checkpoint_bytes());
++            x64_native_reply(op, request, 0, small, 72); return;
+         }
+         default: result = -4; goto failed;
+     }
+--- a/src/resid/sid.cc
++++ b/src/resid/sid.cc
+@@ -459,6 +459,58 @@
+ 
+ 
+ // ----------------------------------------------------------------------------
++// x64 (owned): the complete core, taken and put back in memory. Only into
++// the chip it came from (the voices' sync pointers are this chip's).
++// ----------------------------------------------------------------------------
++void SID::x64_take_core(X64Core& core) const
++{
++  for (int i = 0; i < 3; i++) {
++    core.voice[i] = voice[i];
++  }
++  core.filter = filter;
++  core.bus_value = bus_value;
++  core.bus_value_ttl = bus_value_ttl;
++  core.write_pipeline = write_pipeline;
++  core.write_address = write_address;
++}
++
++void SID::x64_put_core(const X64Core& core)
++{
++  for (int i = 0; i < 3; i++) {
++    voice[i] = core.voice[i];
++  }
++  filter = core.filter;
++  bus_value = core.bus_value;
++  bus_value_ttl = core.bus_value_ttl;
++  write_pipeline = core.write_pipeline;
++  write_address = core.write_address;
++}
++
++int SID::x64_probe(int* out, int capacity) const
++{
++  int n = 0;
++#define X64_PROBE(value) do { if (n < capacity) { out[n] = (int)(value); } n++; } while (0)
++  for (int i = 0; i < 3; i++) {
++    const WaveformGenerator& w = voice[i].wave;
++    const EnvelopeGenerator& e = voice[i].envelope;
++    X64_PROBE(w.accumulator); X64_PROBE(w.shift_register); X64_PROBE(w.shift_register_reset);
++    X64_PROBE(w.shift_pipeline); X64_PROBE(w.pulse_output); X64_PROBE(w.noise_output);
++    X64_PROBE(w.tri_saw_pipeline); X64_PROBE(w.osc3); X64_PROBE(w.waveform_output);
++    X64_PROBE(w.floating_output_ttl);
++    X64_PROBE(e.rate_counter); X64_PROBE(e.rate_period); X64_PROBE(e.exponential_counter);
++    X64_PROBE(e.exponential_counter_period); X64_PROBE(e.envelope_counter); X64_PROBE(e.envelope_pipeline);
++    X64_PROBE(e.exponential_pipeline); X64_PROBE(e.state_pipeline); X64_PROBE(e.hold_zero);
++    X64_PROBE(e.state); X64_PROBE(e.next_state);
++  }
++  X64_PROBE(bus_value); X64_PROBE(bus_value_ttl); X64_PROBE(write_pipeline);
++  X64_PROBE(filter.Vhp); X64_PROBE(filter.Vbp); X64_PROBE(filter.Vbp_x); X64_PROBE(filter.Vbp_vc);
++  X64_PROBE(filter.Vlp); X64_PROBE(filter.Vlp_x); X64_PROBE(filter.Vlp_vc);
++#undef X64_PROBE
++  return n;
++}
++
++
++// ----------------------------------------------------------------------------
+ // Mask for voices routed into the filter / audio output stage.
+ // Used to physically connect/disconnect EXT IN, and for test purposed
+ // (voice muting).
+--- a/src/resid/sid.h
++++ b/src/resid/sid.h
+@@ -95,6 +95,25 @@
+   State read_state();
+   void write_state(const State& state);
+ 
++  // x64 (owned): the chip's complete core in memory, for the SID tracker's
++  // loop, put back into the chip it was taken from: the voices (oscillator,
++  // noise and envelope state, pipelines included), the filter (its
++  // integrators and noise), the bus and the write pipeline. The external
++  // filter and the resampler are output history and go on.
++  struct X64Core {
++    Voice voice[3];
++    Filter filter;
++    reg8 bus_value;
++    cycle_count bus_value_ttl;
++    cycle_count write_pipeline;
++    reg8 write_address;
++  };
++  void x64_take_core(X64Core& core) const;
++  void x64_put_core(const X64Core& core);
++  // The core's values as integers, for proofs: per voice its oscillator,
++  // noise and envelope state, then the bus and the filter's integrators.
++  int x64_probe(int* out, int capacity) const;
++
+   // 16-bit input (EXT IN).
+   void input(short sample);
+ 
+--- a/src/sid/resid.cc
++++ b/src/sid/resid.cc
+@@ -50,6 +50,7 @@
+ } // extern "C"
+ 
+ #include "resid/sid.h"
++#include <new>
+ /* resid-dtv/ is used for DTVSID, but the API is the same */
+ 
+ using namespace reSID;
+@@ -63,7 +64,13 @@
+ 
+     /* resid sid implementation */
+     reSID::SID *sid;
++
++    /* x64 (owned): which chip and settings this is, for the tracker's loop:
++       a core is put back only into the chip it was taken from, as set. */
++    unsigned long x64_serial;
+ };
++
++static unsigned long resid_x64_serials;
+ 
+ typedef struct sound_s sound_t;
+ 
+@@ -92,6 +99,7 @@
+ 
+     psid = new sound_t;
+     psid->sid = new reSID::SID;
++    psid->x64_serial = ++resid_x64_serials;
+ 
+     for (i = 0x00; i <= 0x18; i++) {
+         psid->sid->write(i, sidstate[i]);
+@@ -109,6 +117,7 @@
+     int filters_enabled, model, sampling, passband_percentage, gain_percentage, filter_bias_mV;
+     int rawoutput;
+ 
++    psid->x64_serial = ++resid_x64_serials;
+     if (resources_get_int("SidFilters", &filters_enabled) < 0) {
+         return 0;
+     }
+@@ -435,6 +444,45 @@
+     psid->sid->write_state((const reSID::SID::State)state);
+ }
+ 
++/* x64 (owned): the SID tracker's loop, the chip's core in memory. */
++void *resid_x64_core_take(sound_t *psid, void *core)
++{
++    reSID::SID::X64Core *c = static_cast<reSID::SID::X64Core *>(core);
++    if (!c) {
++        c = new (std::nothrow) reSID::SID::X64Core;
++        if (!c) {
++            return NULL;
++        }
++    }
++    psid->sid->x64_take_core(*c);
++    return c;
++}
++
++void resid_x64_core_put(sound_t *psid, const void *core)
++{
++    psid->sid->x64_put_core(*static_cast<const reSID::SID::X64Core *>(core));
++}
++
++void resid_x64_core_free(void *core)
++{
++    delete static_cast<reSID::SID::X64Core *>(core);
++}
++
++size_t resid_x64_core_bytes(void)
++{
++    return sizeof(reSID::SID::X64Core);
++}
++
++unsigned long resid_x64_serial(sound_t *psid)
++{
++    return psid->x64_serial;
++}
++
++int resid_x64_probe(sound_t *psid, int *out, int capacity)
++{
++    return psid->sid->x64_probe(out, capacity);
++}
++
+ sid_engine_t resid_hooks =
+ {
+     resid_open,
+--- a/src/sid/resid.h
++++ b/src/sid/resid.h
+@@ -27,8 +27,19 @@
+ #ifndef VICE_RESID_H
+ #define VICE_RESID_H
+ 
++#include <stddef.h>
+ #include "types.h"
+ 
+ extern sid_engine_t resid_hooks;
+ 
++/* x64 (owned): the SID tracker's loop takes and puts back the chip's
++   complete core (sid.h's X64Core) in memory; only into the chip of the same
++   serial. The probe gives the core's values as integers, for proofs. */
++void *resid_x64_core_take(struct sound_s *psid, void *core);
++void resid_x64_core_put(struct sound_s *psid, const void *core);
++void resid_x64_core_free(void *core);
++size_t resid_x64_core_bytes(void);
++unsigned long resid_x64_serial(struct sound_s *psid);
++int resid_x64_probe(struct sound_s *psid, int *out, int capacity);
++
+ #endif
+--- a/src/sid/sid.c
++++ b/src/sid/sid.c
+@@ -1002,6 +1002,17 @@
+ char *sid_sound_machine_dump_state(sound_t *psid)
+ {
+     return sid_engine.dump_state(psid);
++}
++
++/* x64 (owned): whether the chips play through reSID, whose core the SID
++   tracker's loop takes and puts back. */
++int sid_x64_engine_is_resid(void)
++{
++#ifdef HAVE_RESID
++    return sid_engine.store == resid_hooks.store;
++#else
++    return 0;
++#endif
+ }
+ 
+ int sid_sound_machine_cycle_based(void)
+--- a/src/sid/sid.h
++++ b/src/sid/sid.h
+@@ -240,6 +240,7 @@
+ void sid_sound_machine_reset(sound_t *psid, CLOCK cpu_clk);
+ char *sid_sound_machine_dump_state(sound_t *psid);
+ int sid_sound_machine_cycle_based(void);
++int sid_x64_engine_is_resid(void);
+ int sid_sound_machine_channels(void);
+ void sid_sound_machine_enable(int enable);
+ sid_engine_model_t **sid_get_engine_model_list(void);
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -1769,6 +1769,16 @@
+     return sound_machine_read(snddata.psid[chipno], addr);
+ }
+ 
++#ifdef WEB64_HOST_NATIVE
++int x64_checkpoint_store(sound_t *psid, uint8_t command);
++
++/* x64 (owned): the chips brought up to this cycle, for a probe at a stop. */
++void sound_x64_sync(void)
++{
++    (void)sound_run_sound();
++}
++#endif
++
+ void sound_store(uint16_t addr, uint8_t val, int chipno)
+ {
+     int i;
+@@ -1780,6 +1790,15 @@
+     if (chipno >= snddata.sound_chip_channels) {
+         return;
+     }
++
++#ifdef WEB64_HOST_NATIVE
++    /* x64 (owned): the SID tracker's loop asks at the chip's unused
++       register $1E, the chip brought up to this cycle above. Taken by the
++       loop when armed; else the chip's as ever. */
++    if (chipno == 0 && addr == 0x1e && x64_checkpoint_store(snddata.psid[0], val)) {
++        return;
++    }
++#endif
+ 
+     /* perform the actual write to the sound chip */
+     sound_machine_store(snddata.psid[chipno], addr, val);
+--- a/src/sound.h
++++ b/src/sound.h
+@@ -309,6 +309,9 @@
+ const char *sound_device_name(unsigned int num);
+ 
+ sound_t *sound_get_psid(unsigned int channel);
++#ifdef WEB64_HOST_NATIVE
++void sound_x64_sync(void);
++#endif
+ 
+ #ifdef SOUND_SYSTEM_FLOAT
+ /* This structure is used by sound producing chips/devices to indicate the left/right mixing in stereo mode per chip channel */

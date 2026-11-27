@@ -1,0 +1,9 @@
+WASM BUILD:
+cmd.exe /d /s /c "call ""..\emsdk\emsdk.bat"" >nul && powershell -NoProfile -ExecutionPolicy Bypass -File | build\web\build-web.ps1"
+
+TEST URL:
+http://127.0.0.1:5173/?file=https://example.com/game.prg&autorun=true&warp=true&joystick=2
+
+http://127.0.0.1:5173/?file=https://archive.org/download/C64RomCollectionByGhostware/Vengeance%20%28Europe%29.D64
+
+https://web64.nofs.ai/?file=https://archive.org/download/C64RomCollectionByGhostware/Vengeance%20%28Europe%29.D64

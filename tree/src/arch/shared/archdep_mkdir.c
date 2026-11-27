@@ -182,7 +182,10 @@ int archdep_mkdir_recursive(const char *pathname, int mode)
         strcpy(buffer + bpos, parts[i]);
         if (archdep_access(buffer, ARCHDEP_ACCESS_F_OK) != 0) {
             /* doesn't exit, create */
-            if (archdep_mkdir(buffer, mode) != 0) {
+            unsigned int isdir = 0;
+            /* Another helper can create this component after our access check. */
+            if (archdep_mkdir(buffer, mode) != 0 &&
+                !(errno == EEXIST && archdep_stat(buffer, NULL, &isdir) == 0 && isdir)) {
                 log_error(LOG_DEFAULT,
                           "%s(): failed to create directory %s: %d (%s).",
                           __func__, buffer, errno, strerror(errno));

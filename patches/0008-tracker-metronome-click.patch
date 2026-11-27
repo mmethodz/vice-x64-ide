@@ -1,0 +1,157 @@
+--- a/src/arch/headless/x64-native-audio-host-api.h
++++ b/src/arch/headless/x64-native-audio-host-api.h
+@@ -20,7 +20,15 @@
+ enum { X64_AUDIO_CONTROL_RUNNING=1, X64_AUDIO_CONTROL_MUTE=2,
+        X64_AUDIO_CONTROL_VOLUME=3, X64_AUDIO_CONTROL_FLUSH=4,
+        X64_AUDIO_CONTROL_REOPEN=5, X64_AUDIO_CONTROL_SUSPEND=6,
+-       X64_AUDIO_CONTROL_LATENCY=7 };
++       X64_AUDIO_CONTROL_LATENCY=7, X64_AUDIO_CONTROL_CLICK=8 };
++/* ST4p, the SID tracker's metronome (monitor-only: mixed by the DSP, never in
++ * the core's samples or capture). CLICK places a click at core clock
++ * reserved[0] | reserved[1] << 32 (reserved[2]: the machine's cycles a second),
++ * volume its gain 0..1, value bit0 the bar's first beat; value 2 alone, every
++ * other field zero, drops every click waiting. A click is heard with the input
++ * frame of its clock, or at once when it comes up to 25 ms late (later: left
++ * out). Input.reserved: the frames the core still holds after this packet, so
++ * its last frame ends that many frames before observed_core_clock. */
+ typedef struct X64AudioHostConfig {
+     uint32_t abi_version, struct_bytes, latency_ms, initial_input_rate;
+     uint32_t initial_input_channels, initial_mute; float initial_volume;
+--- a/src/arch/headless/x64-native-audio-host-impl.h
++++ b/src/arch/headless/x64-native-audio-host-impl.h
+@@ -44,6 +44,23 @@
+     x64_play_leave();
+     return result;
+ }
++/* ST4p: the SID tracker's metronome click at core clock `clock` (flags bit0
++ * the bar's first beat; 2 alone drops every click waiting), with the
++ * machine's cycles a second for the host to place it in its samples. */
++static int x64_play_call_click(uint32_t flags, float gain, uint64_t clock)
++{
++    X64AudioHostControl control;
++    int result;
++    if (!x64_play_enter()) return X64_AUDIO_HOST_PENDING;
++    memset(&control, 0, sizeof(control));
++    control.abi_version = 1; control.struct_bytes = sizeof(control);
++    control.operation = X64_AUDIO_CONTROL_CLICK; control.value = flags; control.volume = gain;
++    control.reserved[0] = (uint32_t)clock; control.reserved[1] = (uint32_t)(clock >> 32);
++    control.reserved[2] = flags == 2 ? 0u : (uint32_t)machine_get_cycles_per_second();
++    result = x64_play_api.control(x64_play_host, &control);
++    x64_play_leave();
++    return result;
++}
+ static DWORD WINAPI x64_play_lifecycle(void *unused)
+ {
+     HMODULE module;
+@@ -244,7 +261,7 @@
+ {
+ #ifdef WINDOWS_COMPILE
+     X64AudioHostInput input;
+-    size_t frames, offset = 0;
++    size_t frames, offset = 0, held;
+     x64_native_audio_host_safe_point();
+     if (!samples || !count || !rate || channels < 1 || channels > 2 || count % channels ||
+         x64_play_paused || x64_play_warp || x64_play_suspended || !x64_play_running || !x64_play_enter()) return;
+@@ -253,10 +270,16 @@
+     input.ring_generation = x64_play_generation; input.observed_core_clock = (uint64_t)maincpu_clk;
+     input.sample_rate = rate; input.channels = channels;
+     frames = count / channels;
++    /* ST4p: the frames the sound buffer keeps after these (the incomplete
++     * fragment): each packet's last frame ends that many, and the packets
++     * after it, before maincpu_clk. */
++    held = (size_t)sound_x64_buffered_frames();
++    held = held > frames ? held - frames : 0;
+     while (offset < frames) {
+         size_t part = frames - offset;
+         if (part > x64_play_api.max_submit_frames) part = x64_play_api.max_submit_frames;
+         input.frame_count = (uint32_t)part;
++        input.reserved = (uint32_t)(held + (frames - offset - part) > (1u << 20) ? (1u << 20) : held + (frames - offset - part));
+         (void)x64_play_api.try_submit(x64_play_host, &input, samples + offset * channels);
+         offset += part;
+     }
+@@ -265,11 +288,16 @@
+     (void)samples; (void)count; (void)rate; (void)channels;
+ #endif
+ }
+-int x64_native_audio_host_control(uint32_t operation, uint32_t value, uint32_t volume_q16)
++int x64_native_audio_host_control(uint32_t operation, uint32_t value, uint32_t volume_q16, uint64_t clock)
+ {
+ #ifdef WINDOWS_COMPILE
+     if (!x64_native_audio_host_available()) return X64_AUDIO_HOST_PENDING;
+-    if (operation < 1 || operation > 7 || volume_q16 > 65536 ||
++    if (operation >= 8 && operation <= 10) {
++        /* ST4p: the SID tracker's metronome. */
++        if (value || (operation == 10 ? (volume_q16 || clock) : (volume_q16 > 65536 || !clock))) return X64_AUDIO_HOST_INVALID;
++        return x64_play_call_click(operation == 10 ? 2u : operation == 9 ? 1u : 0u, (float)volume_q16 / 65536.0f, clock);
++    }
++    if (clock || operation < 1 || operation > 7 || volume_q16 > 65536 ||
+         (operation != 3 && volume_q16) ||
+         ((operation == 1 || operation == 2 || operation == 6) && value > 1) ||
+         ((operation == 3 || operation == 4 || operation == 5) && value) ||
+@@ -280,7 +308,7 @@
+     if (operation == 1 || operation == 6) { x64_native_audio_host_reset(); return X64_AUDIO_HOST_OK; }
+     return x64_play_call_control(operation, value, (float)volume_q16 / 65536.0f);
+ #else
+-    (void)operation; (void)value; (void)volume_q16;
++    (void)operation; (void)value; (void)volume_q16; (void)clock;
+     return X64_AUDIO_HOST_CLOSED;
+ #endif
+ }
+--- a/src/arch/headless/x64-native-audio-host.h
++++ b/src/arch/headless/x64-native-audio-host.h
+@@ -13,7 +13,9 @@
+ void x64_native_audio_host_context(uint64_t epoch, uint64_t generation, int paused, int invalidate);
+ void x64_native_audio_host_reset(void);
+ void x64_native_audio_host_submit(const int16_t *, size_t, uint32_t rate, uint32_t channels);
+-int x64_native_audio_host_control(uint32_t operation, uint32_t value, uint32_t volume_q16);
++/* ST4p: operations 8 (a metronome click at core clock `clock`), 9 (the
++ * bar's first beat) and 10 (every click waiting dropped); 0 for the rest. */
++int x64_native_audio_host_control(uint32_t operation, uint32_t value, uint32_t volume_q16, uint64_t clock);
+ void x64_native_audio_host_status(uint32_t *loader_state, int32_t *loader_error, unsigned char status[176]);
+ void x64_native_audio_host_request_stop(void);
+ int x64_native_audio_host_shutdown_complete(void);
+--- a/src/arch/headless/x64-native-host-impl.h
++++ b/src/arch/headless/x64-native-host-impl.h
+@@ -327,11 +327,13 @@
+             unsigned char status[192] = {0};
+             uint32_t loader; int32_t error; int control_result = 0;
+             if (op == 43) {
++                /* ST4p: operations 8 and 9 (a metronome click) carry
++                 * its core clock at 24. */
+                 if (n != 32 || x64_get32(p) != 1 || x64_get32(p + 4) != 32 ||
+-                    x64_get32(p + 20) || x64_get64(p + 24)) break;
++                    x64_get32(p + 20) || (x64_get32(p + 8) != 8 && x64_get32(p + 8) != 9 && x64_get64(p + 24))) break;
+                 if (!x64_native_audio_host_available()) { result = -4; goto failed; }
+                 control_result = x64_native_audio_host_control(x64_get32(p + 8),
+-                    x64_get32(p + 12), x64_get32(p + 16));
++                    x64_get32(p + 12), x64_get32(p + 16), x64_get64(p + 24));
+             } else if (n) break;
+             x64_put32(status, 1); x64_put32(status + 4, 192);
+             x64_native_audio_host_status(&loader, &error, status + 16);
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -1777,6 +1777,14 @@
+ {
+     (void)sound_run_sound();
+ }
++
++/* x64 (owned, ST4p): the frames the sound buffer holds now. During the
++   device's write: those written, and after them the incomplete fragment
++   kept for the next flush (whose last frame ends at the current cycle). */
++int sound_x64_buffered_frames(void)
++{
++    return snddata.bufptr;
++}
+ #endif
+ 
+ void sound_store(uint16_t addr, uint8_t val, int chipno)
+--- a/src/sound.h
++++ b/src/sound.h
+@@ -311,6 +311,7 @@
+ sound_t *sound_get_psid(unsigned int channel);
+ #ifdef WEB64_HOST_NATIVE
+ void sound_x64_sync(void);
++int sound_x64_buffered_frames(void);
+ #endif
+ 
+ #ifdef SOUND_SYSTEM_FLOAT

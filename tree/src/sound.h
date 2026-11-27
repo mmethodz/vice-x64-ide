@@ -309,6 +309,10 @@ unsigned int sound_device_num(void);
 const char *sound_device_name(unsigned int num);
 
 sound_t *sound_get_psid(unsigned int channel);
+#ifdef WEB64_HOST_NATIVE
+void sound_x64_sync(void);
+int sound_x64_buffered_frames(void);
+#endif
 
 #ifdef SOUND_SYSTEM_FLOAT
 /* This structure is used by sound producing chips/devices to indicate the left/right mixing in stereo mode per chip channel */

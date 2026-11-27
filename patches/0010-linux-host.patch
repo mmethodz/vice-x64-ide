@@ -1,0 +1,370 @@
+--- a/src/arch/headless/archdep.c
++++ b/src/arch/headless/archdep.c
+@@ -78,6 +78,13 @@
+ 
+     archdep_create_user_cache_dir();
+     archdep_create_user_config_dir();
++#ifdef LINUX_COMPILE
++    /* x64: the log file lives in the XDG state dir (~/.local/state/vice), a
++     * separate directory on Linux that the headless UI never created, so a
++     * fresh account could not open the log. On Windows the state dir is the
++     * config dir (%APPDATA%\vice), created just above. */
++    archdep_create_user_state_dir();
++#endif
+ 
+     /* needed for early log control (parses for -silent/-verbose) */
+     log_early_init(*argc, argv);
+--- a/src/arch/headless/x64-native-delivery-impl.h
++++ b/src/arch/headless/x64-native-delivery-impl.h
+@@ -1,13 +1,14 @@
+ /* Included once after the core APIs. GPL-2.0-or-later, like VICE.
+- * Fixed LE bytes, aligned Windows Interlocked64, no native pointer wire ABI.
+- * Private paging-file section. The creator owns mapping/reader lease lifetime.
++ * Fixed LE bytes, aligned 64-bit atomics, no native pointer wire ABI.
++ * Private host page (x64-native-shared.h). The creator owns mapping/reader
++ * lease lifetime.
+  */
+ #include "x64-native-delivery.h"
+ #include "x64-native-audio-host.h"
++#include "x64-native-shared.h"
+ #include <stdlib.h>
+ #include <string.h>
+-#ifdef WINDOWS_COMPILE
+-#include <windows.h>
++#ifdef X64_NATIVE_SHARED
+ #define X64_DLY_TOTAL UINT64_C(12653184)
+ #define X64_DLY_FRAME_OFFSET 4096
+ #define X64_DLY_FRAME_STRIDE 4194432
+@@ -52,16 +53,15 @@
+ }
+ static uint64_t x64_dly_load(size_t offset)
+ {
+-    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(x64_dly_view + offset), 0, 0);
++    return x64_native_shared_load(x64_dly_view + offset);
+ }
+ static void x64_dly_store(size_t offset, uint64_t value)
+ {
+-    InterlockedExchange64((volatile LONG64 *)(x64_dly_view + offset), (LONG64)value);
++    x64_native_shared_store(x64_dly_view + offset, value);
+ }
+ static int x64_dly_cas(size_t offset, uint64_t expected, uint64_t value)
+ {
+-    return (uint64_t)InterlockedCompareExchange64(
+-        (volatile LONG64 *)(x64_dly_view + offset), (LONG64)value, (LONG64)expected) == expected;
++    return x64_native_shared_cas(x64_dly_view + offset, expected, value);
+ }
+ static void x64_dly_add_drop(uint64_t *counter, uint64_t count, size_t offset)
+ {
+@@ -111,18 +111,9 @@
+ 
+ void x64_native_delivery_prepare(uint64_t epoch, uint64_t generation, int paused)
+ {
+-#ifdef WINDOWS_COMPILE
+-    const char *name = getenv("X64_NATIVE_DELIVERY");
+-    const unsigned char *p;
+-    HANDLE mapping;
++#ifdef X64_NATIVE_SHARED
+     size_t i;
+-    if (!name || !*name) return;
+-    for (p = (const unsigned char *)name; *p; ++p) if (*p < 32 || *p > 126) return;
+-    mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+-    if (!mapping) return;
+-    x64_dly_view = (unsigned char *)MapViewOfFile(mapping,
+-        FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)X64_DLY_TOTAL);
+-    CloseHandle(mapping);
++    x64_dly_view = x64_native_shared_open("X64_NATIVE_DELIVERY", (size_t)X64_DLY_TOTAL);
+     if (!x64_dly_view) return;
+     if ((uintptr_t)x64_dly_view % 64) goto rejected;
+     if (memcmp(x64_dly_view, "X64DLY01", 8) ||
+@@ -146,14 +137,14 @@
+     x64_dly_invalidate();
+     return;
+ rejected:
+-    UnmapViewOfFile(x64_dly_view); x64_dly_view = NULL;
++    x64_native_shared_close(x64_dly_view, (size_t)X64_DLY_TOTAL); x64_dly_view = NULL;
+ #else
+     (void)epoch; (void)generation; (void)paused;
+ #endif
+ }
+ int x64_native_delivery_available(void)
+ {
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     return x64_dly_active();
+ #else
+     return 0;
+@@ -161,7 +152,7 @@
+ }
+ uint64_t x64_native_delivery_runtime(void)
+ {
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     return x64_dly_active() ? x64_dly_runtime : 0;
+ #else
+     return 0;
+@@ -170,14 +161,14 @@
+ void x64_native_delivery_poll(void)
+ {
+     x64_native_audio_host_safe_point();
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     (void)x64_dly_active();
+ #endif
+ }
+ void x64_native_delivery_context(uint64_t epoch, uint64_t generation, int paused, int invalidate)
+ {
+     x64_native_audio_host_context(epoch, generation, paused, invalidate);
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     if (!x64_dly_active()) return;
+     if (epoch != x64_dly_epoch || generation != x64_dly_apply || !!paused != x64_dly_paused || invalidate) {
+         x64_dly_epoch = epoch; x64_dly_apply = generation; x64_dly_paused = !!paused;
+@@ -190,11 +181,11 @@
+ void x64_native_delivery_audio_reset(void)
+ {
+     x64_native_audio_host_reset();
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     x64_dly_invalidate();
+ #endif
+ }
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+ static void x64_dly_publish_frame(const uint8_t *pixels, uint32_t width, uint32_t height,
+     uint64_t frame, uint64_t observed_clock)
+ {
+@@ -249,7 +240,7 @@
+ #endif
+ void x64_native_delivery_frame(const uint8_t *pixels, uint32_t width, uint32_t height, uint64_t frame)
+ {
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     if (!x64_dly_active() || !pixels || !width || !height || width > 1024 || height > 1024) return;
+     x64_dly_last_render_valid = 1;
+     x64_dly_last_render_epoch = x64_dly_epoch; x64_dly_last_render_apply = x64_dly_apply;
+@@ -263,7 +254,7 @@
+ void x64_native_delivery_audio(const int16_t *samples, size_t count, uint32_t rate, uint32_t channels)
+ {
+     x64_native_audio_host_submit(samples, count, rate, channels);
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     uint64_t write, read, available;
+     size_t frames, accepted, i;
+     if (!x64_dly_active() || !samples || !count || !rate || channels < 1 || channels > 2 || count % channels) return;
+--- a/src/arch/headless/x64-native-launch-permit.h
++++ b/src/arch/headless/x64-native-launch-permit.h
+@@ -1,5 +1,6 @@
+ /* x64-owned native launch authorization. GPL-2.0-or-later, like VICE.
+- * This paging-file mapping contains no project bytes and creates no host file.
++ * This host page (x64-native-shared.h) contains no project bytes and creates
++ * no host file.
+  * The core thread claims a ticket exactly once, immediately before injection.
+  * Revocation after that claim cannot interrupt or partially apply the program.
+  */
+@@ -8,8 +9,8 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#ifdef WINDOWS_COMPILE
+-#include <windows.h>
++#include "x64-native-shared.h"
++#ifdef X64_NATIVE_SHARED
+ static unsigned char *x64_native_launch_permit_view;
+ 
+ static int x64_native_launch_permit_metadata(void)
+@@ -25,23 +26,12 @@
+ 
+ static void x64_native_launch_permit_prepare(void)
+ {
+-#ifdef WINDOWS_COMPILE
+-    const char *name = getenv("X64_NATIVE_LAUNCH_PERMIT");
+-    HANDLE mapping;
+-    const unsigned char *p;
+-    /* The same-release host uses an ASCII Local\\X64Launch-... name. Do not
+-     * silently reinterpret malformed input or fall back to an on-disk file. */
+-    if (!name || !*name) return;
+-    for (p = (const unsigned char *)name; *p; ++p) {
+-        if (*p < 32 || *p > 126) return;
+-    }
+-    mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+-    if (!mapping) return;
+-    x64_native_launch_permit_view = (unsigned char *)MapViewOfFile(
+-        mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 32);
+-    CloseHandle(mapping);
++#ifdef X64_NATIVE_SHARED
++    /* The same-release host names an ASCII Local\\X64Launch-... section on
++     * Windows and its sealed memfd as fd:<n> on Linux. */
++    x64_native_launch_permit_view = x64_native_shared_open("X64_NATIVE_LAUNCH_PERMIT", 32);
+     if (!x64_native_launch_permit_metadata()) {
+-        if (x64_native_launch_permit_view) UnmapViewOfFile(x64_native_launch_permit_view);
++        if (x64_native_launch_permit_view) x64_native_shared_close(x64_native_launch_permit_view, 32);
+         x64_native_launch_permit_view = NULL;
+     }
+ #endif
+@@ -49,7 +39,7 @@
+ 
+ static int x64_native_launch_permit_available(void)
+ {
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     return x64_native_launch_permit_metadata();
+ #else
+     return 0;
+@@ -58,14 +48,12 @@
+ 
+ static int x64_native_launch_permit_armed(uint64_t serial)
+ {
+-#ifdef WINDOWS_COMPILE
+-    volatile LONG64 *word;
++#ifdef X64_NATIVE_SHARED
+     if (!serial || serial > (UINT64_MAX >> 2) ||
+         !x64_native_launch_permit_available()) return 0;
+-    word = (volatile LONG64 *)(x64_native_launch_permit_view + 24);
+     /* Admission can avoid known-stale dispatch side effects, but it does NOT
+      * authorize application: the trap must still win the separate claim. */
+-    return (uint64_t)InterlockedCompareExchange64(word, 0, 0) == ((serial << 2) | 1);
++    return x64_native_shared_load(x64_native_launch_permit_view + 24) == ((serial << 2) | 1);
+ #else
+     (void)serial;
+     return 0;
+@@ -74,17 +62,14 @@
+ 
+ static int x64_native_launch_permit_claim(uint64_t serial)
+ {
+-#ifdef WINDOWS_COMPILE
++#ifdef X64_NATIVE_SHARED
+     uint64_t armed, claimed;
+-    volatile LONG64 *word;
+     if (!serial || serial > (UINT64_MAX >> 2) ||
+         !x64_native_launch_permit_available()) return 0;
+-    word = (volatile LONG64 *)(x64_native_launch_permit_view + 24);
+     armed = (serial << 2) | 1; claimed = (serial << 2) | 2;
+-    /* Windows mappings are page aligned, so the offset-24 atomic is aligned.
+-     * Interlocked CAS is the linearization point shared with host revocation. */
+-    return (uint64_t)InterlockedCompareExchange64(word, (LONG64)claimed,
+-        (LONG64)armed) == armed;
++    /* Mappings are page aligned, so the offset-24 atomic is aligned. The CAS
++     * is the linearization point shared with host revocation. */
++    return x64_native_shared_cas(x64_native_launch_permit_view + 24, armed, claimed);
+ #else
+     (void)serial;
+     return 0; /* Guarded launch is not qualified on this platform. */
+--- /dev/null
++++ b/src/arch/headless/x64-native-shared.h
+@@ -0,0 +1,116 @@
++/* x64-owned host control pages, GPL-2.0-or-later, like VICE.
++ * The launch permit and the frame/audio delivery ring are pages the host
++ * creates and the helper maps; they hold no project bytes and no host file.
++ * Windows: a paging-file section named by an ASCII Local\X64... string.
++ * Linux: a sealed memfd (size fixed by F_SEAL_SHRINK|F_SEAL_GROW) the host
++ * leaves open at a fixed descriptor, named "fd:<n>"; no global name exists.
++ * Words are aligned 64-bit sequentially consistent atomics on both.
++ */
++#ifndef X64_NATIVE_SHARED_H
++#define X64_NATIVE_SHARED_H
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#if defined(WINDOWS_COMPILE) || defined(LINUX_COMPILE)
++#define X64_NATIVE_SHARED 1
++#ifdef WINDOWS_COMPILE
++#include <windows.h>
++#else
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++/* Linux ABI values; <fcntl.h> declares them only under _GNU_SOURCE, and this
++ * translation unit includes it before any such definition. */
++#ifndef F_GET_SEALS
++#define F_GET_SEALS 1034
++#endif
++#ifndef F_SEAL_SHRINK
++#define F_SEAL_SHRINK 0x0002
++#endif
++#ifndef F_SEAL_GROW
++#define F_SEAL_GROW 0x0004
++#endif
++#endif
++
++/* NULL when the variable is absent or malformed: never reinterpret it and
++ * never fall back to an on-disk file. */
++static unsigned char *x64_native_shared_open(const char *variable, size_t bytes)
++{
++    const char *name = getenv(variable);
++    const unsigned char *p;
++#ifdef WINDOWS_COMPILE
++    HANDLE mapping;
++    unsigned char *view;
++    if (!name || !*name) return NULL;
++    for (p = (const unsigned char *)name; *p; ++p) {
++        if (*p < 32 || *p > 126) return NULL;
++    }
++    mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
++    if (!mapping) return NULL;
++    view = (unsigned char *)MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)bytes);
++    CloseHandle(mapping);
++    return view;
++#else
++    long descriptor = 0;
++    struct stat info;
++    void *view;
++    int seals;
++    if (!name || strncmp(name, "fd:", 3) || !name[3] || (name[3] == '0' && name[4])) return NULL;
++    for (p = (const unsigned char *)name + 3; *p; ++p) {
++        if (*p < '0' || *p > '9' || descriptor > 9999) return NULL;
++        descriptor = descriptor * 10 + (*p - '0');
++    }
++    if (descriptor < 3 || descriptor > 9999) return NULL;
++    /* Only the host's sealed memfd of exactly this size: a shrinkable file
++     * could fault a later access, a larger one is not the same-release page. */
++    seals = fcntl((int)descriptor, F_GET_SEALS);
++    if (seals < 0 || (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW) ||
++        fstat((int)descriptor, &info) || !S_ISREG(info.st_mode) || (uint64_t)info.st_size != (uint64_t)bytes) {
++        close((int)descriptor);
++        return NULL;
++    }
++    view = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, (int)descriptor, 0);
++    close((int)descriptor); /* The mapping keeps the page; no descriptor stays inheritable. */
++    return view == MAP_FAILED ? NULL : (unsigned char *)view;
++#endif
++}
++static void x64_native_shared_close(unsigned char *view, size_t bytes)
++{
++#ifdef WINDOWS_COMPILE
++    (void)bytes;
++    UnmapViewOfFile(view);
++#else
++    munmap(view, bytes);
++#endif
++}
++static uint64_t x64_native_shared_load(unsigned char *word)
++{
++#ifdef WINDOWS_COMPILE
++    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)word, 0, 0);
++#else
++    return __atomic_load_n((volatile uint64_t *)word, __ATOMIC_SEQ_CST);
++#endif
++}
++static void x64_native_shared_store(unsigned char *word, uint64_t value)
++{
++#ifdef WINDOWS_COMPILE
++    InterlockedExchange64((volatile LONG64 *)word, (LONG64)value);
++#else
++    __atomic_store_n((volatile uint64_t *)word, value, __ATOMIC_SEQ_CST);
++#endif
++}
++/* The compare-and-swap is the linearization point shared with the host. */
++static int x64_native_shared_cas(unsigned char *word, uint64_t expected, uint64_t value)
++{
++#ifdef WINDOWS_COMPILE
++    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)word,
++        (LONG64)value, (LONG64)expected) == expected;
++#else
++    return __atomic_compare_exchange_n((volatile uint64_t *)word, &expected, value, 0,
++        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++#endif
++}
++#endif
++#endif

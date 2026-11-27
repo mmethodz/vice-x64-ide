@@ -1,0 +1,39 @@
+--- a/src/arch/headless/archdep.c
++++ b/src/arch/headless/archdep.c
+@@ -76,14 +76,16 @@
+     /* set argv0 for program_name()/boot_path() calls (yes, not ideal) */
+     archdep_program_path_set_argv0(argv[0]);
+ 
++#ifdef LINUX_COMPILE
++    /* The XDG roots themselves may not exist on the first launch. */
++    if (archdep_mkdir_recursive(archdep_user_cache_path(), 0700) != 0 ||
++        archdep_mkdir_recursive(archdep_user_config_path(), 0700) != 0 ||
++        archdep_mkdir_recursive(archdep_user_state_path(), 0700) != 0) {
++        return -1;
++    }
++#else
+     archdep_create_user_cache_dir();
+     archdep_create_user_config_dir();
+-#ifdef LINUX_COMPILE
+-    /* x64: the log file lives in the XDG state dir (~/.local/state/vice), a
+-     * separate directory on Linux that the headless UI never created, so a
+-     * fresh account could not open the log. On Windows the state dir is the
+-     * config dir (%APPDATA%\vice), created just above. */
+-    archdep_create_user_state_dir();
+ #endif
+ 
+     /* needed for early log control (parses for -silent/-verbose) */
+--- a/src/arch/shared/archdep_mkdir.c
++++ b/src/arch/shared/archdep_mkdir.c
+@@ -182,7 +182,10 @@
+         strcpy(buffer + bpos, parts[i]);
+         if (archdep_access(buffer, ARCHDEP_ACCESS_F_OK) != 0) {
+             /* doesn't exit, create */
+-            if (archdep_mkdir(buffer, mode) != 0) {
++            unsigned int isdir = 0;
++            /* Another helper can create this component after our access check. */
++            if (archdep_mkdir(buffer, mode) != 0 &&
++                !(errno == EEXIST && archdep_stat(buffer, NULL, &isdir) == 0 && isdir)) {
+                 log_error(LOG_DEFAULT,
+                           "%s(): failed to create directory %s: %d (%s).",
+                           __func__, buffer, errno, strerror(errno));
